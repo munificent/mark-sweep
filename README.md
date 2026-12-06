@@ -31,10 +31,26 @@ catch the loss):
 
     make test
 
-For the tricolor and write-barrier variants there is also an
-[interactive animation](docs/tricolor-animation.html) — the gc2/gc6
-killer tests replayed under all four barrier settings, with each
-outcome citing its C binary.
+Every stage also has a self-contained interactive animation in
+`docs/` — open the file in a browser (no build, no server). Each page
+replays that stage's tests frame by frame, exposes the expected-fail
+builds as switches, and cites its C binary in every outcome banner:
+
+| Animation | Stage(s) | What it replays |
+|---|---|---|
+| [`marksweep-animation.html`](docs/marksweep-animation.html) | gc0 / gc1 | recursive vs. worklist marking, the deep chain, the adaptive threshold |
+| [`tricolor-animation.html`](docs/tricolor-animation.html) | gc2 / gc6 | the killer tests under all four barrier settings |
+| [`copying-animation.html`](docs/copying-animation.html) | gc3 | Cheney scan, forwarding husks, stale C pointers, heap overflow |
+| [`generational-animation.html`](docs/generational-animation.html) | gc4 / gc4s | promotion, remembered set, age thresholds, `REMSET_OFF` |
+| [`compact-animation.html`](docs/compact-animation.html) | gc5 | the three Lisp2 passes, the order-preserving slide |
+| [`regions-animation.html`](docs/regions-animation.html) | gc7 | the region grid, slot-level rssets, Garbage-First, the CSET budget |
+| [`zgc-animation.html`](docs/zgc-animation.html) | gc8 | colored pointers, the load barrier's fast/slow path, lazy healing |
+| [`refcount-animation.html`](docs/refcount-animation.html) | gc9 / gc10 | the three-step store idiom, the cycle leak, trial deletion, scan-black |
+
+Appending `?selftest` to any of them (e.g.
+`docs/zgc-animation.html?selftest`) replaces the player with a
+self-check that replays the page's model against the transcribed
+output of the C binaries.
 
 Suggested reading order: each file's header comment, then its diff
 against the stage it was built from, then the tests at the bottom.

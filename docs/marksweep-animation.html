@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>标记-清除 —— 根集合、环、递归 vs worklist（gc0 / gc1）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 24px;
+         color: #222; background: #fff; max-width: 1000px; }
+  h1 { font-size: 22px; }
+  h3 { font-size: 13px; margin: 12px 0 4px; color: #555; }
+  #blurb { color: #555; min-height: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+              margin: 6px 0; }
+  .controls span { color: #555; font-size: 13px; }
+  .controls .gap { width: 14px; }
+  button { padding: 5px 10px; border: 1px solid #bbb; border-radius: 6px;
+           background: #fff; cursor: pointer; font-size: 13px; }
+  button.on { background: #272b30; color: #fff; border-color: #272b30; }
+  button:disabled { opacity: .4; cursor: default; }
+  #banner { display: none; padding: 10px 14px; border-radius: 8px; margin: 8px 0;
+            font-weight: 600; }
+  #banner.ok { background: #e6f4ea; color: #1e6b34; border: 1px solid #1e6b34; }
+  #banner.crash { background: #fdecea; color: #a1251c; border: 1px solid #a1251c; }
+  .main { display: flex; gap: 20px; align-items: flex-start; }
+  #graph { border: 1px solid #ddd; border-radius: 8px; background: #fafafa; flex: none; }
+  .side { min-width: 215px; }
+  .phase { display: inline-block; padding: 3px 10px; border-radius: 12px;
+           font-size: 13px; font-weight: 600; }
+  .phase.MUT { background: #eee; color: #555; }
+  .phase.MARK { background: #98a1ab; color: #fff; }
+  .phase.SWEEP { background: #b0743a; color: #fff; }
+  .phase.DONE { background: #2a6fd6; color: #fff; }
+  .phase.END { background: #272b30; color: #fff; }
+  .cell { display: inline-block; padding: 3px 9px; margin: 2px; border-radius: 6px;
+          border: 1px solid #555; font-size: 13px; background: #fff; }
+  .cell.on { background: #272b30; color: #fff; }
+  .cell.top { border-color: #2a6fd6; border-width: 2px; }
+  .stackv { display: flex; flex-direction: column; align-items: flex-start; }
+  .frame { padding: 2px 8px; border-left: 3px solid #98a1ab; margin: 2px 0;
+           background: #f4f4f6; font-family: ui-monospace, Menlo, monospace;
+           font-size: 12px; }
+  .frame.top { border-left-color: #272b30; background: #e8e8ec; font-weight: 600; }
+  .empty { color: #aaa; font-size: 13px; }
+  .counts { font-size: 13px; }
+  .gauge { position: relative; height: 12px; border: 1px solid #999; border-radius: 6px;
+           margin: 4px 0; width: 195px; background: #fff; }
+  .gauge i { position: absolute; left: 0; top: 0; bottom: 0; background: #98a1ab;
+             border-radius: 5px; }
+  .gauge.full i { background: #c0392b; }
+  .legend { color: #666; font-size: 12px; margin: 6px 0; }
+  #heap { display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+          padding: 14px 8px 8px; border: 1px solid #ddd; border-radius: 8px;
+          background: #fafafa; min-height: 44px; font-size: 13px; }
+  .hcell { position: relative; padding: 4px 9px; border: 1px solid #555;
+           border-radius: 6px; background: #fff; }
+  .hcell.on { background: #272b30; color: #fff; }
+  .hcell.root { box-shadow: 0 0 0 2px #2a6fd6; }
+  .hcell.hot { background: #ffe9a8; }
+  .hcell.hot.on { background: #6b6426; }
+  .hcell.sw { outline: 2px solid #e68a00; }
+  .hcell.gone { border: 1px dashed #c0392b; color: #c0392b; opacity: .55;
+                background: #fff; text-decoration: line-through; }
+  .hcell .ptr { position: absolute; left: 50%; top: -15px; transform: translateX(-50%);
+                font-size: 10px; color: #e68a00; white-space: nowrap; }
+  .sep { width: 18px; height: 12px; border-left: 2px dotted #bbb; margin: 0 6px; }
+  #narr { margin-top: 12px; padding: 10px 12px; background: #f4f4f6;
+          border-radius: 8px; font-size: 14px; min-height: 20px; }
+  #selftest { background: #222; color: #7CFC00; padding: 12px; border-radius: 8px;
+              font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>标记-清除 —— 根集合、环、递归 vs worklist（gc0 / gc1）</h1>
+<p id="blurb"></p>
+<div class="controls">
+  <span>场景：</span><button id="scn-S1">S1 可达性</button>
+  <button id="scn-S2">S2 环</button><button id="scn-S3">S3 深链</button>
+  <button id="scn-S4">S4 自适应阈值</button>
+</div>
+<div class="controls">
+  <span>标记器：</span>
+  <button id="mk-RECUR">递归（gc0）</button><button id="mk-WORK">worklist（gc1）</button>
+  <span class="gap"></span>
+  <button id="btn-reset">⏮</button><button id="btn-back">◀</button>
+  <button id="btn-step">步进 ▶</button><button id="btn-skip">下一阶段 ⏭</button>
+  <button id="btn-play">自动 ▶▶</button>
+</div>
+<div id="banner"></div>
+<div class="main">
+  <svg id="graph" width="560" height="300"></svg>
+  <div class="side">
+    <div id="phase" class="phase MUT">mutator</div>
+    <h3>VM 栈（根集合）</h3><div id="vmstack"></div>
+    <div id="cbox"><h3>C 调用栈（上 = 最深）</h3><div id="cstack" class="stackv"></div></div>
+    <div id="wbox"><h3>worklist（上 = 下一个弹出）</h3><div id="worklist" class="stackv"></div>
+      <div id="workcap" class="empty"></div></div>
+    <h3>堆占用（numObjects / maxObjects）</h3>
+    <div class="gauge" id="gauge"><i></i></div>
+    <div id="counts" class="counts"></div>
+  </div>
+</div>
+<h3>堆 —— 侵入式链表（sweep 沿此扫：firstObject → … → NULL）</h3>
+<div id="heap"></div>
+<div class="legend">白 = 未标记 · 黑 = 已标记 · 红虚线 = 已 free · 蓝环 = 在 VM 栈上（根） ·
+  黄底 = 当前步骤操作的对象 · 橙框 = sweep 游标 object</div>
+<div id="narr"></div>
+<pre id="selftest" style="display:none"></pre>
+
+<script id="model">
+// Standalone-extractable: NO DOM references below this line.
+// Semantics authority: gc0_baseline.c / gc1_iterative.c.
+
+const INIT_OBJ_NUM_MAX = 8;
+const S3_DEPTH = 8;              /* toy scale; gc1's test5 chains 1,000,000 deep */
+const S4_ITERS_SHOWN = 4;        /* perfTest runs 1000; frames replay the first 4 */
+
+const MARKERS = {
+  RECUR: { name: '递归 mark（gc0）' },
+  WORK:  { name: '显式 worklist（gc1）' },
+};
+
+const SCENARIOS = {
+  S1: {
+    name: 'S1 可达性',
+    blurb: 'push 出 ((1,2),(3,4))。根 = VM 栈：栈上只有 c，其余 6 个对象都是经 c 的字段边走到的。',
+  },
+  S2: {
+    name: 'S2 环',
+    blurb: 'a = (1,2)、b = (3,4)，再写 a->tail = b、b->tail = a：成环，同时 2 和 4 失去唯一引用。',
+  },
+  S3: {
+    name: 'S3 深链',
+    blurb: '链深 ' + S3_DEPTH + '（缩放演示；gc1 的 test5 是 1,000,000）。递归 mark 每下一层就多一个 C 栈帧；worklist 用显式栈迭代——这条链上它始终不超过 2 项。',
+  },
+  S4: {
+    name: 'S4 自适应阈值', burst: true,
+    blurb: 'perfTest：每轮 push 20 个 int 再 pop 20 个。堆触顶才收集，收集后阈值 = 存活数 × 2 —— 看 GC 何时触发、回收多少。',
+  },
+};
+
+function runScenario(scnId, markerId, opts) {
+  opts = opts || {};
+  const snapOn = opts.snap !== false;
+  const scn = SCENARIOS[scnId];
+  const S = { objects: {}, firstObject: null, numObjects: 0,
+              maxObjects: INIT_OBJ_NUM_MAX, vmStack: [], cstack: [],
+              work: [], workCap: 0 };
+  const frames = [], log = [];
+  const stats = { cstackPeak: 0, workPeak: 0, cycleStops: 0,
+                  sweepOrder: [], freed: [] };
+  let detail = false;   /* the featured gc(): snapshot every mark/sweep step */
+  let pending = null;   /* S4: a burst of identical mutator ops -> one frame */
+
+  const clone = v => JSON.parse(JSON.stringify(v));
+  function heapIds() {
+    const ids = [];
+    for (let id = S.firstObject; id !== null; id = S.objects[id].next) ids.push(id);
+    return ids;
+  }
+  function snap(desc, x) {
+    if (!snapOn) return;
+    frames.push(Object.assign({
+      desc: desc, phase: 'MUT', objects: clone(S.objects), heap: heapIds(),
+      vmStack: S.vmStack.slice(), cstack: S.cstack.slice(),
+      work: S.work.slice(), workCap: S.workCap,
+      numObjects: S.numObjects, maxObjects: S.maxObjects,
+      sweepAt: null, focus: [], gcLine: null,
+    }, x || {}));
+  }
+  const mSnap = (desc, focus) => {
+    if (detail) snap(desc, { phase: 'MARK', focus: focus });
+  };
+
+  /* ---- Mutator (gc0/gc1 are identical here) ---- */
+  function newObject(id, kind) {
+    if (S.numObjects === S.maxObjects) gc(false, 'newObject：numObjects == maxObjects');
+    S.objects[id] = { id: id, kind: kind, marked: 0, next: S.firstObject,
+                      freed: false };
+    S.firstObject = id;
+    S.numObjects++;
+    return S.objects[id];
+  }
+  function pushInt(id, value) {
+    const o = newObject(id, 'INT');
+    o.value = value;
+    S.vmStack.push(id);
+    tick('pushInt(' + value + ') → ' + id + ' 入栈', id, value);
+  }
+  function pushPair(id) {
+    const o = newObject(id, 'PAIR');
+    o.tail = S.vmStack.pop();
+    o.head = S.vmStack.pop();
+    S.vmStack.push(id);
+    tick('pushPair → ' + id + ' = (' + o.head + ', ' + o.tail + ')：弹两个、建 pair、入栈', id);
+  }
+  function pop() {
+    const id = S.vmStack.pop();
+    tick('pop ← ' + id + '（引用交还调用方；对象仍在堆上）', id);
+  }
+  function setField(id, field, valueId) {
+    const o = S.objects[id], old = o[field];
+    o[field] = valueId;
+    snap('mutator: ' + id + '->' + field + ' = ' + valueId + ' —— 覆盖了指向 ' + old +
+         ' 的唯一引用：' + old + ' 从根不可达，沦为垃圾（裸写，本阶段没有屏障）',
+         { focus: [id, old] });
+  }
+  /* Non-burst scenarios take one frame per op; S4 folds a burst into one. */
+  function tick(desc, focus, value) {
+    if (!scn.burst) { snap('mutator: ' + desc, { focus: [focus] }); return; }
+    if (!pending) pending = { kind: desc.indexOf('push') === 0 ? 'push' : 'pop',
+                              value: value, n: 0, stackFrom: S.vmStack.length,
+                              heapFrom: S.numObjects };
+    pending.n++;
+  }
+  function flush() {
+    const p = pending;
+    pending = null;
+    if (!p || !snapOn) return;
+    snap(p.kind === 'push'
+      ? 'mutator: pushInt(' + p.value + ') ×' + p.n + ' —— 堆 ' + p.heapFrom + ' → ' +
+        S.numObjects + (S.numObjects === S.maxObjects ? '（触顶：下一次分配先 gc()）' : '')
+      : 'mutator: pop ×' + p.n + ' —— VM 栈 ' + p.stackFrom + ' → ' + S.vmStack.length +
+        '：引用交还调用方，堆上这些对象失去根（此刻与活对象无从区分，要等 mark）');
+  }
+
+  /* ---- gc(): markAll -> sweep -> adaptive threshold ---- */
+  function gc(featured, via) {
+    flush();
+    const before = S.numObjects;
+    detail = !!featured;
+    if (featured) snap('gc() —— ① markAll()：从根集合（VM 栈）出发标记', { phase: 'MARK' });
+    markAll();
+    if (featured) snap('② sweep()：沿侵入式链表扫全堆——未标记者摘链 free，已标记者清位', { phase: 'SWEEP' });
+    sweep();
+    S.maxObjects = S.numObjects === 0 ? INIT_OBJ_NUM_MAX : S.numObjects * 2;
+    const line = 'Collected ' + (before - S.numObjects) + ' objects, ' +
+                 S.numObjects + ' remaining.';
+    log.push(line);
+    snap((featured ? '' : via + ' → gc()（过程折叠，逐步展开见 S1/S2）—— ') + '③ ' + line +
+         ' —— maxObjects = ' + (S.numObjects === 0
+            ? 'INIT_OBJ_NUM_MAX = ' + S.maxObjects + '（全灭，复位初值）'
+            : S.numObjects + ' × 2 = ' + S.maxObjects + '（存活数 × 2）'),
+         { phase: 'DONE', gcLine: line });
+    detail = false;
+  }
+
+  function markAll() {
+    if (markerId === 'RECUR') {
+      for (let i = 0; i < S.vmStack.length; i++) mark(S.vmStack[i]);
+    } else {
+      worklistMarkAll();
+    }
+  }
+
+  /* gc0: recursion on the C stack. The marked check comes first — that
+     early return is what terminates cycles. */
+  function mark(id) {
+    const o = S.objects[id];
+    S.cstack.push(id);
+    if (S.cstack.length > stats.cstackPeak) stats.cstackPeak = S.cstack.length;
+    if (o.marked) {
+      stats.cycleStops++;
+      mSnap('call mark(' + id + ')：已标记 → 立即返回（早退检查在最前——环在此终结）', [id]);
+      S.cstack.pop();
+      return;
+    }
+    o.marked = 1;
+    if (o.kind === 'INT') {
+      mSnap('call mark(' + id + ')：marked = 1 —— 叶子节点，返回', [id]);
+      S.cstack.pop();
+      return;
+    }
+    mSnap('call mark(' + id + ')：marked = 1 —— 先递归 head、再递归 tail（C 栈深 ' + S.cstack.length + '）', [id]);
+    mark(o.head);
+    mark(o.tail);
+    S.cstack.pop();
+    mSnap('mark(' + id + ')：head、tail 均已返回 —— 弹栈（C 栈深 ' + S.cstack.length + '）', [id]);
+  }
+
+  /* gc1: explicit LIFO worklist; pops drive the loop, cycles terminate on
+     the already-marked skip. */
+  function workPush(id) {
+    let grew = false;
+    if (S.work.length === S.workCap) {
+      S.workCap = S.workCap === 0 ? 64 : S.workCap * 2;
+      grew = true;
+    }
+    S.work.push(id);
+    return grew;
+  }
+  function worklistMarkAll() {
+    const seeds = [];
+    for (let i = 0; i < S.vmStack.length; i++) {
+      workPush(S.vmStack[i]);
+      seeds.push(S.vmStack[i]);
+    }
+    mSnap('markAll：根全部压入 worklist（种子）—— 之后 C 栈深恒为 1', seeds);
+    while (S.work.length > 0) {
+      const id = S.work.pop(), o = S.objects[id];
+      if (o.marked) {
+        stats.cycleStops++;
+        mSnap('弹出 ' + id + '：已标记 → continue 跳过（已处理过；环与共享引用在此终结）', [id]);
+        continue;
+      }
+      o.marked = 1;
+      let desc = '弹出 ' + id + '：marked = 1';
+      if (o.kind === 'PAIR') {
+        const g = workPush(o.head) | workPush(o.tail);
+        desc += ' —— head、tail 入 worklist（后进先出：下一轮先弹 tail）';
+        if (g) desc += '；worklist 满 → realloc 容量翻倍到 ' + S.workCap;
+      }
+      if (S.work.length > stats.workPeak) stats.workPeak = S.work.length;
+      mSnap(desc, [id]);
+    }
+    S.workCap = 0;   /* free(work.items) */
+  }
+
+  function sweep() {
+    let prev = null, cur = S.firstObject;   /* Object** object == &prev->next */
+    while (cur !== null) {
+      const o = S.objects[cur];
+      stats.sweepOrder.push(cur);
+      if (o.marked === 0) {
+        S.numObjects--;
+        if (prev === null) S.firstObject = o.next;
+        else S.objects[prev].next = o.next;
+        o.freed = true;
+        stats.freed.push(cur);
+        if (detail) snap('sweep：' + cur + ' 未标记 → 摘链、free()（堆 ' + S.numObjects + ' 个）',
+                         { phase: 'SWEEP', focus: [cur] });
+        cur = o.next;   /* the cursor stays: the next object slid into this link */
+      } else {
+        o.marked = 0;
+        if (detail) snap('sweep：' + cur + ' 已标记 → 清标记位（留给下一轮），前进',
+                         { phase: 'SWEEP', sweepAt: cur, focus: [cur] });
+        prev = cur;
+        cur = o.next;
+      }
+    }
+  }
+
+  function freeVM() {
+    flush();
+    S.vmStack.length = 0;
+    gc(false, 'freeVM：stackSize = 0');
+  }
+
+  /* ---- Scenario scripts (the C tests, op for op) ---- */
+  if (scnId === 'S1') {                      /* test3 */
+    pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+    pushInt('n3', 3); pushInt('n4', 4); pushPair('b');
+    pushPair('c');
+    gc(true);
+    freeVM();
+  } else if (scnId === 'S2') {               /* test4 */
+    pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+    pushInt('n3', 3); pushInt('n4', 4); pushPair('b');
+    setField('a', 'tail', 'b');
+    setField('b', 'tail', 'a');
+    gc(true);
+    freeVM();
+  } else if (scnId === 'S3') {               /* gc1 test5, scaled down */
+    pushInt('n0', 0);
+    for (let i = 1; i <= S3_DEPTH; i++) {
+      pushInt('n' + i, i);
+      pushPair('p' + i);
+    }
+    gc(true);
+    freeVM();
+  } else if (scnId === 'S4') {               /* perfTest */
+    const iters = opts.iterations || S4_ITERS_SHOWN;
+    for (let i = 0; i < iters; i++) {
+      flush();
+      for (let j = 0; j < 20; j++) pushInt('i' + i + '_' + j, i);
+      flush();
+      for (let k = 0; k < 20; k++) pop();
+      flush();
+    }
+    if (!snapOn) freeVM();   /* the full run ends with freeVM, as C does */
+  }
+
+  /* ---- Outcome ---- */
+  let tally = null;
+  if (scnId === 'S4') {
+    if (snapOn) {
+      tally = runScenario('S4', markerId, { snap: false, iterations: 1000 }).tally;
+    } else {
+      tally = { total: log.length, lines: {} };
+      for (const l of log) tally.lines[l] = (tally.lines[l] || 0) + 1;
+    }
+  }
+  const last = log[log.length - 1];
+  let outcome;
+  if (scnId === 'S1') {
+    outcome = { kind: 'OK',
+      text: '7 个对象全部存活 —— 根栈上只有 1 个（c），另外 6 个靠字段边可达',
+      evidence: 'gc0_baseline / gc1_iterative 的 Test 3："Collected 0 objects, 7 remaining."' };
+  } else if (scnId === 'S2') {
+    outcome = { kind: 'OK',
+      text: '回收 2 个（n2、n4），存活 4 个 —— 环 a↔b 完好；标记在"已标记"处停下 ' +
+            stats.cycleStops + ' 次，没有无限递归',
+      evidence: 'gc0_baseline / gc1_iterative 的 Test 4："Collected 2 objects, 4 remaining."' };
+  } else if (scnId === 'S3') {
+    outcome = markerId === 'RECUR'
+      ? { kind: 'CRASH',
+          text: 'STACK OVERFLOW! —— 动画规模下 C 栈已深 ' + stats.cstackPeak +
+                ' 层（= 链深 + 1，随链长线性增长）',
+          evidence: 'gc0 的递归 mark 走 1,000,000 层链要 1,000,000 个 C 栈帧，超过 8 MB 主线程栈 → exit 139（SIGSEGV）' }
+      : { kind: 'OK',
+          text: '深链完好 —— C 栈深恒为 1；worklist 峰值 ' + stats.workPeak +
+                ' 项（链挂在 head 上，tail 的 int 即弹即弃：与链深无关）',
+          evidence: 'gc1_iterative 的 Test 5："Collected 0 objects, 1999999 remaining."' };
+  } else {
+    const order = ['Collected 0 objects, 8 remaining.', 'Collected 0 objects, 16 remaining.',
+                   'Collected 20 objects, 12 remaining.', 'Collected 20 objects, 4 remaining.',
+                   'Collected 20 objects, 0 remaining.'];
+    outcome = { kind: 'OK', tally: tally,
+      text: '1000 轮 × (20 push / 20 pop) 共 ' + tally.total + ' 次 GC，每次成本只与当时堆大小成正比',
+      evidence: 'perfTest 实测（C 二进制同数）：' +
+                order.map(l => '“' + l + '”×' + (tally.lines[l] || 0)).join('、') +
+                '（末行是 freeVM）' };
+  }
+  snap(scn.name + ' 结局 —— ' + last, { phase: 'END', outcome: outcome });
+
+  return { frames: frames, log: log, stats: stats, outcome: outcome, tally: tally };
+}
+
+function runSelfTest(out) {
+  let pass = 0, fail = 0;
+  const lines = [];
+  const t = (cond, msg) => { cond ? pass++ : fail++;
+    lines.push((cond ? 'PASS' : 'FAIL') + ' ' + msg); };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const MARKED = ['c', 'a', 'b', 'n1', 'n2', 'n3', 'n4'];
+
+  // gc() output lines below are transcribed from the real binaries.
+  for (const m of ['RECUR', 'WORK']) {
+    let r = runScenario('S1', m);
+    t(eq(r.log, ['Collected 0 objects, 7 remaining.', 'Collected 7 objects, 0 remaining.']),
+      'S1/' + m + ' gc 输出 == C 的 Test 3');
+    t(eq(r.stats.sweepOrder.slice(0, 7), ['c', 'b', 'n4', 'n3', 'a', 'n2', 'n1']),
+      'S1/' + m + ' sweep 沿链表序（新对象在前）');
+    const sw = r.frames.find(f => f.desc.indexOf('② sweep') === 0);
+    t(eq(Object.keys(sw.objects).filter(id => sw.objects[id].marked).sort(), MARKED.slice().sort()),
+      'S1/' + m + ' sweep 入口处 7 个全部已标记（两种标记器结果一致）');
+
+    r = runScenario('S2', m);
+    t(eq(r.log, ['Collected 2 objects, 4 remaining.', 'Collected 4 objects, 0 remaining.']),
+      'S2/' + m + ' gc 输出 == C 的 Test 4');
+    t(eq(r.stats.freed, ['n4', 'n2', 'b', 'n3', 'a', 'n1']),
+      'S2/' + m + ' 先按链表序回收 n4、n2；freeVM 清空根后环 a↔b 一并回收');
+    t(r.stats.cycleStops === 2,
+      'S2/' + m + ' 两次在"已标记"处停下（一次环边、一次环上的另一个根）——没有无限递归');
+    const fin = r.frames[r.frames.length - 1];
+    t(fin.objects.a.freed && fin.objects.b.freed,
+      'S2/' + m + ' 终局：根集为空时环也回收（tracing 不怕环）');
+  }
+  t(runScenario('S1', 'RECUR').stats.cstackPeak === 3 && runScenario('S1', 'WORK').stats.cstackPeak === 0,
+    'S1 递归 C 栈峰值 3；worklist 版 C 栈不随图加深');
+  t(runScenario('S1', 'WORK').stats.workPeak === 3, 'S1 worklist 峰值 3');
+
+  // gc1's test5 (1,000,000 deep) prints a GC each time its all-live heap
+  // doubles; the toy replay reproduces the first two lines verbatim.
+  const prefix = ['Collected 0 objects, 8 remaining.', 'Collected 0 objects, 16 remaining.'];
+  for (const m of ['RECUR', 'WORK']) {
+    const r = runScenario('S3', m);
+    t(eq(r.log.slice(0, 2), prefix), 'S3/' + m + ' 建链途中两次自动 GC 的输出 == gc1 test5 前两行');
+    t(r.log[2] === 'Collected 0 objects, 17 remaining.' && r.outcome.kind === (m === 'RECUR' ? 'CRASH' : 'OK'),
+      'S3/' + m + ' 结局 ' + r.outcome.kind + ' 与 C 证据一致');
+  }
+  t(runScenario('S3', 'RECUR').stats.cstackPeak === S3_DEPTH + 1,
+    'S3 递归：C 栈峰值 == 链深 + 1（随链长线性增长）');
+  // The chain hangs off head (pushPair: tail = the int just pushed). LIFO
+  // pops the int tail first and discards it, so the worklist never grows.
+  const w = runScenario('S3', 'WORK');
+  t(w.stats.workPeak === 2 && w.stats.cstackPeak === 0,
+    'S3 worklist：峰值 2，与链深无关；C 栈不加深');
+
+  // perfTest: 1000 iterations -> 2000 GCs, distributed exactly as the
+  // binaries print it (499 "20/4" + freeVM's "20/0").
+  const shown = runScenario('S4', 'RECUR');
+  t(eq(shown.log, ['Collected 0 objects, 8 remaining.', 'Collected 0 objects, 16 remaining.',
+                   'Collected 20 objects, 12 remaining.', 'Collected 20 objects, 4 remaining.',
+                   'Collected 0 objects, 8 remaining.', 'Collected 0 objects, 16 remaining.',
+                   'Collected 20 objects, 12 remaining.']),
+    'S4 前 4 轮的 GC 序列 == perfTest 输出的前 7 行');
+  t(eq(shown.tally, { total: 2000, lines: {
+      'Collected 0 objects, 8 remaining.': 500, 'Collected 0 objects, 16 remaining.': 500,
+      'Collected 20 objects, 12 remaining.': 500, 'Collected 20 objects, 4 remaining.': 499,
+      'Collected 20 objects, 0 remaining.': 1 } }),
+    'S4 全程 2000 次 GC 的分布 == perfTest 实测');
+
+  lines.push('== ' + pass + ' passed, ' + fail + ' failed ==');
+  if (out) out(lines.join('\n'));
+  return { pass: pass, fail: fail, lines: lines };
+}
+</script>
+
+<script>
+// ---- UI (all DOM references live below this line) ----
+const BOX = { PAIR: [110, 46], INT: [64, 34] };
+const LAYOUT = {
+  S1: { W: 560, H: 300, c: [225, 16], a: [100, 150], b: [350, 150],
+        n1: [88, 254], n2: [198, 254], n3: [338, 254], n4: [448, 254] },
+  S2: { W: 560, H: 280, a: [80, 112], b: [380, 112], n1: [36, 20], n3: [336, 20],
+        n2: [100, 222], n4: [400, 222] },
+  S3: (function () {           /* a vertical chain: head links down, tail holds the int */
+    const L = { W: 400, H: 0 };
+    for (let i = S3_DEPTH; i >= 1; i--) {
+      const y = 16 + (S3_DEPTH - i) * 62;
+      L['p' + i] = [110, y];
+      L['n' + i] = [300, y + 6];
+    }
+    L.n0 = [110, 16 + S3_DEPTH * 62];
+    L.H = L.n0[1] + 46;
+    return L;
+  })(),
+};
+const PHASE = { MUT: 'mutator', MARK: '① mark', SWEEP: '② sweep', DONE: '③ 阈值', END: '结局' };
+let cur = { scn: 'S1', marker: 'RECUR', run: null, idx: 0, timer: null };
+
+function rebuild() {
+  cur.run = runScenario(cur.scn, cur.marker);
+  cur.idx = Math.min(cur.idx, cur.run.frames.length - 1);
+  document.getElementById('blurb').textContent = SCENARIOS[cur.scn].blurb;
+  render();
+}
+function render() {
+  const f = cur.run.frames[cur.idx];
+  drawGraph(f);
+  drawSide(f);
+  drawHeap(f);
+  document.getElementById('narr').textContent =
+    (cur.idx + 1) + '/' + cur.run.frames.length + '  ' + f.desc;
+  const b = document.getElementById('banner');
+  if (f.outcome) {
+    b.style.display = 'block';
+    b.className = f.outcome.kind === 'CRASH' ? 'crash' : 'ok';
+    b.textContent = (f.outcome.kind === 'CRASH' ? '\u2718 ' : '\u2714 ') + f.outcome.text +
+      ' \u2014\u2014 C 证据：' + f.outcome.evidence;
+  } else b.style.display = 'none';
+  syncButtons();
+}
+
+/* Geometry helpers: rectEdgePoint is where the ray from the rect's centre
+   towards `from` crosses its border. */
+function rectEdgePoint(b, from) {
+  const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  const dx = from[0] - cx, dy = from[1] - cy;
+  if (dx === 0 && dy === 0) return [cx, cy];
+  const s = Math.min(dx !== 0 ? (b.w / 2) / Math.abs(dx) : Infinity,
+                     dy !== 0 ? (b.h / 2) / Math.abs(dy) : Infinity);
+  return [cx + dx * s, cy + dy * s];
+}
+function esc(s) { return String(s); }
+
+function drawGraph(f) {
+  const svg = document.getElementById('graph');
+  const L = LAYOUT[cur.scn];
+  if (!L) { svg.style.display = 'none'; return; }
+  svg.style.display = '';
+  const k = Math.min(1, 460 / L.H);
+  svg.setAttribute('viewBox', '0 0 ' + L.W + ' ' + L.H);
+  svg.setAttribute('width', Math.round(L.W * k));
+  svg.setAttribute('height', Math.round(L.H * k));
+  const box = id => {
+    const wh = BOX[f.objects[id].kind];
+    return { x: L[id][0], y: L[id][1], w: wh[0], h: wh[1] };
+  };
+  const ids = Object.keys(f.objects).filter(id => L[id]);
+  let edges = '', nodes = '';
+  for (const id of ids) {
+    const o = f.objects[id];
+    if (o.kind !== 'PAIR' || o.freed) continue;
+    for (const fld of ['head', 'tail']) {
+      const tgt = o[fld];
+      if (!tgt || !f.objects[tgt] || f.objects[tgt].freed || !L[tgt]) continue;
+      const b = box(id), tb = box(tgt);
+      const back = !f.objects[tgt].freed && f.objects[tgt].kind === 'PAIR' &&
+                   (f.objects[tgt].head === id || f.objects[tgt].tail === id);
+      let d, lx, ly;
+      if (back && b.y === tb.y) {
+        /* reciprocal edges: two arcs inside the gap between the boxes */
+        const mid = (b.x + b.w + tb.x) / 2;
+        const ltr = b.x < tb.x;
+        const y = ltr ? b.y + 18 : b.y + 34;
+        const x1 = ltr ? b.x + b.w : b.x, x2 = ltr ? tb.x : tb.x + tb.w;
+        d = 'M' + x1 + ' ' + y + ' Q' + mid + ' ' + (y + (ltr ? -30 : 30)) + ' ' + x2 + ' ' + y;
+        lx = mid; ly = y + (ltr ? -34 : 42);
+      } else {
+        const half = { x: b.x + (fld === 'head' ? 0 : b.w / 2), y: b.y + 14,
+                       w: b.w / 2, h: b.h - 14 };
+        const sc = [half.x + half.w / 2, half.y + half.h / 2];
+        const tc = [tb.x + tb.w / 2, tb.y + tb.h / 2];
+        const p1 = rectEdgePoint(half, tc), p2 = rectEdgePoint(tb, sc);
+        d = 'M' + p1[0] + ' ' + p1[1] + ' L' + p2[0] + ' ' + p2[1];
+        lx = null;
+      }
+      edges += '<path d="' + d + '" fill="none" stroke="#888" stroke-width="1.5" ' +
+               'marker-end="url(#arrow)"/>';
+      if (lx !== null) edges += '<text x="' + lx + '" y="' + ly + '" text-anchor="middle" ' +
+        'font-size="11" fill="#666">' + id + '.' + fld + '</text>';
+    }
+  }
+  for (const id of ids) {
+    const o = f.objects[id], b = box(id);
+    const on = o.marked === 1, hot = f.focus.indexOf(id) >= 0;
+    const rooted = f.vmStack.indexOf(id) >= 0 && !o.freed;
+    if (hot) nodes += '<rect x="' + (b.x - 7) + '" y="' + (b.y - 7) + '" width="' + (b.w + 14) +
+      '" height="' + (b.h + 14) + '" rx="10" fill="#ffe9a8"/>';
+    if (rooted) nodes += '<rect x="' + (b.x - 3.5) + '" y="' + (b.y - 3.5) + '" width="' + (b.w + 7) +
+      '" height="' + (b.h + 7) + '" rx="8" fill="none" stroke="#2a6fd6" stroke-width="2.5"/>' +
+      '<text x="' + (b.x + b.w + 10) + '" y="' + (b.y + 8) + '" font-size="11" ' +
+      'font-weight="600" fill="#2a6fd6">根</text>';
+    if (o.freed) {
+      const dash = 'stroke-dasharray="6 4" stroke="#c0392b" fill="#fff"';
+      nodes += '<g opacity=".45"><rect x="' + b.x + '" y="' + b.y + '" width="' + b.w +
+        '" height="' + b.h + '" rx="7" ' + dash + '/>' +
+        '<text x="' + (b.x + b.w / 2) + '" y="' + (b.y + b.h / 2 + 5) +
+        '" text-anchor="middle" font-size="13" fill="#c0392b">' + id + '</text></g>';
+      continue;
+    }
+    const fill = on ? '#272b30' : '#fff', stroke = on ? '#272b30' : '#555';
+    const txt = on ? '#fff' : '#222', sub = on ? '#c8ccd2' : '#777';
+    if (o.kind === 'INT') {
+      nodes += '<rect x="' + b.x + '" y="' + b.y + '" width="' + b.w + '" height="' + b.h +
+        '" rx="7" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.5"/>' +
+        '<text x="' + (b.x + b.w / 2) + '" y="' + (b.y + 22) + '" text-anchor="middle" ' +
+        'font-size="13" fill="' + txt + '">' + id + ' = ' + o.value + '</text>';
+    } else {
+      const c1 = b.x + b.w / 4, c2 = b.x + 3 * b.w / 4;
+      nodes += '<rect x="' + b.x + '" y="' + b.y + '" width="' + b.w + '" height="' + b.h +
+        '" rx="7" fill="' + fill + '" stroke="' + stroke + '" stroke-width="1.5"/>' +
+        '<line x1="' + b.x + '" y1="' + (b.y + 14) + '" x2="' + (b.x + b.w) + '" y2="' + (b.y + 14) +
+        '" stroke="' + sub + '"/>' +
+        '<line x1="' + (b.x + b.w / 2) + '" y1="' + (b.y + 14) + '" x2="' + (b.x + b.w / 2) +
+        '" y2="' + (b.y + b.h) + '" stroke="' + sub + '"/>' +
+        '<text x="' + (b.x + b.w / 2) + '" y="' + (b.y + 11) + '" text-anchor="middle" ' +
+        'font-size="11" font-weight="600" fill="' + txt + '">' + id + '</text>';
+      for (const [fld, cx] of [['head', c1], ['tail', c2]]) {
+        const tgt = f.objects[o[fld]];
+        const tgtColor = tgt && tgt.freed ? '#e05a4e' : txt;
+        nodes += '<text x="' + cx + '" y="' + (b.y + 26) + '" text-anchor="middle" font-size="9" ' +
+          'fill="' + sub + '">' + fld + '</text>' +
+          '<text x="' + cx + '" y="' + (b.y + 41) + '" text-anchor="middle" font-size="12" ' +
+          'fill="' + tgtColor + '">' + o[fld] + '</text>';
+      }
+    }
+  }
+  svg.innerHTML = '<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" ' +
+    'markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+    '<path d="M0 0 L10 5 L0 10 z" fill="#888"/></marker></defs>' + edges + nodes;
+}
+
+function drawSide(f) {
+  document.getElementById('vmstack').innerHTML = f.vmStack.length
+    ? f.vmStack.map(id => '<span class="cell' + (f.objects[id].marked ? ' on' : '') + '">' + id + '</span>').join('') +
+      '<span class="empty">← 栈顶</span>'
+    : '<span class="empty">（空）</span>';
+  const recur = cur.marker === 'RECUR';
+  document.getElementById('cbox').style.display = recur ? '' : 'none';
+  document.getElementById('wbox').style.display = recur ? 'none' : '';
+  document.getElementById('cstack').innerHTML = f.cstack.length
+    ? f.cstack.slice().reverse().map((id, i) =>
+        '<div class="frame' + (i === 0 ? ' top' : '') + '">mark(' + id + ')</div>').join('') +
+      '<div class="empty">C 栈深 ' + f.cstack.length + '</div>'
+    : '<div class="empty">（空）C 栈深 0</div>';
+  document.getElementById('worklist').innerHTML = f.work.length
+    ? f.work.slice().reverse().map((id, i) =>
+        '<span class="cell' + (i === 0 ? ' top' : '') + (f.objects[id].marked ? ' on' : '') + '">' + id + '</span>').join('')
+    : '<span class="empty">（空）</span>';
+  document.getElementById('workcap').textContent = 'worklist 已用 ' + f.work.length + ' / 容量 ' + f.workCap;
+  const full = f.numObjects === f.maxObjects;
+  document.getElementById('counts').textContent = 'numObjects ' + f.numObjects +
+    ' / maxObjects ' + f.maxObjects + (full ? '（触顶：下次分配先 gc）' : '');
+  const g = document.getElementById('gauge');
+  g.className = 'gauge' + (full ? ' full' : '');
+  g.firstElementChild.style.width = Math.min(100, 100 * f.numObjects / f.maxObjects) + '%';
+  const st = document.getElementById('phase');
+  st.textContent = PHASE[f.phase];
+  st.className = 'phase ' + f.phase;
+}
+
+function drawHeap(f) {
+  const label = id => {
+    const o = f.objects[id];
+    return cur.scn === 'S4' ? String(o.value) : (o.kind === 'INT' ? id + '=' + o.value : id);
+  };
+  let h = '<span class="empty">firstObject</span>';
+  h += f.heap.map(id => {
+    const o = f.objects[id], sw = f.sweepAt === id;
+    return '<span class="empty">→</span><span class="hcell' + (o.marked ? ' on' : '') +
+      (f.vmStack.indexOf(id) >= 0 ? ' root' : '') + (f.focus.indexOf(id) >= 0 ? ' hot' : '') +
+      (sw ? ' sw' : '') + '">' + (sw ? '<span class="ptr">object ➜</span>' : '') + label(id) + '</span>';
+  }).join('');
+  h += '<span class="empty">→ NULL</span>';
+  const dead = Object.keys(f.objects).filter(id => f.objects[id].freed);
+  if (dead.length) h += '<span class="sep"></span><span class="empty">已 free：</span>' +
+    dead.map(id => '<span class="hcell gone">' + label(id) + '</span>').join('');
+  document.getElementById('heap').innerHTML = h;
+}
+
+function syncButtons() {
+  for (const id of ['S1', 'S2', 'S3', 'S4'])
+    document.getElementById('scn-' + id).classList.toggle('on', cur.scn === id);
+  for (const id of Object.keys(MARKERS))
+    document.getElementById('mk-' + id).classList.toggle('on', cur.marker === id);
+  document.getElementById('btn-step').disabled = cur.idx >= cur.run.frames.length - 1;
+  document.getElementById('btn-back').disabled = cur.idx <= 0;
+}
+function stopPlay() {
+  if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
+}
+function step() { cur.idx = Math.min(cur.idx + 1, cur.run.frames.length - 1); render(); }
+function back() { cur.idx = Math.max(cur.idx - 1, 0); render(); }
+function skipPhase() {     /* jump to the next frame of a different phase */
+  const p = cur.run.frames[cur.idx].phase;
+  const j = cur.run.frames.findIndex((f, i) => i > cur.idx && f.phase !== p);
+  cur.idx = j < 0 ? cur.run.frames.length - 1 : j;
+  render();
+}
+function play() {
+  if (cur.timer) { stopPlay(); return; }
+  cur.timer = setInterval(() => {
+    if (cur.idx >= cur.run.frames.length - 1) { stopPlay(); return; }
+    step();
+  }, 700);
+}
+
+document.querySelectorAll('[id^=scn-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.scn = b.id.slice(4); cur.idx = 0; rebuild(); });
+document.querySelectorAll('[id^=mk-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.marker = b.id.slice(3); rebuild(); });
+document.getElementById('btn-step').onclick = () => { stopPlay(); step(); };
+document.getElementById('btn-back').onclick = () => { stopPlay(); back(); };
+document.getElementById('btn-skip').onclick = () => { stopPlay(); skipPhase(); };
+document.getElementById('btn-reset').onclick = () => { stopPlay(); cur.idx = 0; render(); };
+document.getElementById('btn-play').onclick = play;
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') { stopPlay(); step(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { stopPlay(); back(); e.preventDefault(); }
+  else if (e.key === ' ') { play(); e.preventDefault(); }
+});
+
+if (location.search.indexOf('selftest') >= 0) {
+  /* Diagnostic mode: no interactive run is built (cur.run stays null),
+     so the controls stay hidden rather than armed and crashing. */
+  document.querySelectorAll('.controls').forEach(c => c.style.display = 'none');
+  runSelfTest(s => { document.getElementById('selftest').textContent = s; });
+  document.getElementById('selftest').style.display = 'block';
+} else {
+  rebuild();
+}
+</script>
+</body>
+</html>

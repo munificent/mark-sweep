@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>区域化收集 —— 逐区疏散与 Garbage-First（gc7）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 24px;
+         color: #222; background: #fff; max-width: 1040px; }
+  h1 { font-size: 22px; }
+  h3 { font-size: 13px; margin: 12px 0 4px; color: #555; }
+  #blurb { color: #555; min-height: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+              margin: 6px 0; }
+  .controls span { color: #555; font-size: 13px; }
+  .controls .gap { width: 14px; }
+  button { padding: 5px 10px; border: 1px solid #bbb; border-radius: 6px;
+           background: #fff; cursor: pointer; font-size: 13px; }
+  button.on { background: #272b30; color: #fff; border-color: #272b30; }
+  button.bad { background: #c0392b; color: #fff; border-color: #c0392b; }
+  button:disabled { opacity: .4; cursor: default; }
+  #banner { display: none; padding: 10px 14px; border-radius: 8px; margin: 8px 0;
+            font-weight: 600; }
+  #banner.ok { background: #e6f4ea; color: #1e6b34; border: 1px solid #1e6b34; }
+  #banner.crash { background: #fdecea; color: #a1251c; border: 1px solid #a1251c; }
+  .phase { display: inline-block; padding: 3px 10px; border-radius: 12px;
+           font-size: 13px; font-weight: 600; }
+  .phase.MUT { background: #eee; color: #555; }
+  .phase.CENSUS { background: #98a1ab; color: #fff; }
+  .phase.SELECT { background: #7a4fa3; color: #fff; }
+  .phase.EVAC { background: #b0743a; color: #fff; }
+  .phase.DONE { background: #2a6fd6; color: #fff; }
+  .phase.CRASH { background: #c0392b; color: #fff; }
+  .phase.END { background: #272b30; color: #fff; }
+  #grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 10px;
+          border: 1px solid #ddd; border-radius: 8px; background: #fafafa; }
+  .reg { border: 1px solid #bbb; border-radius: 7px; padding: 4px 5px 5px; min-height: 64px;
+         background: #fff; position: relative; }
+  .reg.FREE { border-style: dashed; border-color: #ccc; color: #aaa; background: transparent; }
+  .reg.EDEN { background: #e6f5e8; border-color: #7cb98a; }
+  .reg.OLD { background: #e7eef9; border-color: #8aa6d6; }
+  .reg.cset { outline: 3px solid #e68a00; }
+  .reg.tgt { outline: 3px dashed #7a4fa3; outline-offset: -6px; }
+  .reg.hot { box-shadow: 0 0 0 3px #ffe08a; }
+  .rhead { display: flex; gap: 6px; align-items: baseline; font-size: 11px; color: #555; }
+  .rhead b { font-size: 12px; color: #222; }
+  .reg.FREE .rhead b { color: #999; }
+  .rhead .role { font-weight: 600; }
+  .reg.EDEN .role { color: #1e6b34; } .reg.OLD .role { color: #2a52a3; }
+  .rslots { display: flex; gap: 2px; margin-top: 4px; }
+  .rsl { position: relative; flex: 1 1 0; min-width: 0; height: 30px; border: 1px solid #777;
+         border-radius: 4px; background: #fff; font-size: 9px; text-align: center;
+         padding-top: 3px; overflow: hidden; }
+  .rsl.empty { border-style: dashed; border-color: #ccc; background: transparent; }
+  .rsl.on { background: #272b30; color: #fff; border-color: #272b30; }
+  .rsl.fwd { border: 1px dashed #c0392b; color: #c0392b; background: #fff6f5; }
+  .rsl.root { box-shadow: 0 0 0 2px #2a6fd6; }
+  .rsl.hot { outline: 2px solid #e6b800; outline-offset: 1px; }
+  .rsl i { position: absolute; left: 1px; bottom: 0; font-style: normal; font-size: 7px; color: #bbb; }
+  .rbar { position: relative; height: 16px; border: 1px solid #999; border-radius: 4px;
+          margin-top: 8px; background: #fff; }
+  .rbar u { position: absolute; left: 0; top: 0; bottom: 0; background: #b9c4d4; border-radius: 3px; }
+  .rbar b { position: absolute; left: 0; top: 0; bottom: 0; background: #272b30; border-radius: 3px; }
+  .row { display: flex; gap: 30px; align-items: flex-start; margin-top: 12px; flex-wrap: wrap; }
+  .cell { display: inline-block; padding: 3px 9px; margin: 2px; border-radius: 6px;
+          border: 1px solid #555; font-size: 13px; background: #fff; }
+  .cell small { color: #888; }
+  .cell.top { border-color: #e68a00; border-width: 2px; }
+  .cell.hot { background: #ffe9a8; }
+  .cell.rem { border-color: #2a6fd6; background: #dbe9fb; font-size: 12px; }
+  .empty { color: #aaa; font-size: 13px; }
+  #tallies { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: flex-start; padding: 10px 14px; }
+  .stat small { display: block; color: #666; font-size: 11px; }
+  .stat b { font-size: 16px; }
+  .legend { color: #666; font-size: 12px; margin: 6px 0; }
+  #narr { margin-top: 12px; padding: 10px 12px; background: #f4f4f6;
+          border-radius: 8px; font-size: 14px; min-height: 20px; }
+  #selftest { background: #222; color: #7CFC00; padding: 12px; border-radius: 8px;
+              font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>区域化收集 —— 逐区疏散与 Garbage-First（gc7）</h1>
+<p id="blurb"></p>
+<div class="controls">
+  <span>场景：</span><button id="scn-S1">S1 年轻代疏散</button>
+  <button id="scn-S2">S2 跨区环与 rset 种子</button><button id="scn-S3">S3 remembered set 杀手</button>
+  <button id="scn-S4">S4 Garbage-First</button><button id="scn-S5">S5 CSET 预算</button>
+  <button id="scn-S6">S6 收集梯子</button><button id="scn-S7">S7 perfTest</button>
+  <button id="scn-S8">S8 堆耗尽</button>
+</div>
+<div class="controls">
+  <span>构建：</span><button id="bld-final">默认构建</button>
+  <button id="bld-rsetOff">RSET_OFF（gc7_bo）</button><button id="bld-nofilt">种子不过滤（临时构建）</button>
+  <span class="gap"></span>
+  <button id="btn-reset">⏮</button><button id="btn-back">◀</button>
+  <button id="btn-step">步进 ▶</button><button id="btn-skip">下一阶段 ⏭</button>
+  <button id="btn-play">自动 ▶▶</button>
+</div>
+<div id="banner"></div>
+<div id="grid"></div>
+<div class="legend">绿 = eden（分配中）· 蓝 = old · 灰虚线 = free ·
+  <b style="color:#e68a00">橙框</b> = 本次停顿的 cset（要疏散的区）·
+  <b style="color:#7a4fa3">紫虚线</b> = 疏散目标区 · 深色槽 = 已标记 ·
+  红虚线槽 = 转发 husk（尸体里存着新地址）· 蓝环 = 在 VM 栈上（根）·
+  黄框 = 当前步骤涉及的对象 · S6–S8 是真实规模（每区 512 槽），格内画 used / live 条</div>
+<div class="gen" id="tallies"></div>
+<div class="row">
+  <div><div id="phase" class="phase MUT">mutator</div>
+    <h3>VM 栈（根集合）</h3><div id="vmstack"></div></div>
+  <div><h3>remembered set（指向本区的槽位）</h3><div id="remset"></div></div>
+  <div><h3>slot worklist（存 Object**）</h3><div id="slots"></div></div>
+</div>
+<div id="narr"></div>
+<pre id="selftest" style="display:none"></pre>
+
+<script id="model">
+// Standalone-extractable: NO DOM references below this line.
+// Semantics authority: gc7_regions.c.
+
+const RC = 16;                      /* REGION_COUNT */
+const RS_REAL = 512, RS_TOY = 8;    /* REGION_SIZE: the toy shows every slot */
+const BUDGET = 2;                   /* CSET_BUDGET */
+
+const BUILDS = {
+  final:   { name: '默认构建', rset: true, filter: true },
+  rsetOff: { name: 'RSET_OFF', rset: false, filter: true },
+  nofilt:  { name: '种子不过滤', rset: true, filter: false },
+};
+
+const SCENARIOS = {
+  S1: { name: 'S1 年轻代疏散', toy: true,
+    blurb: 'test3：一棵 7 个对象的小树住在 eden 区。young GC = census → 选出 cset → 把存活对象当作一个闭包复制进 old 区。' },
+  S2: { name: 'S2 跨区环与 rset 种子', toy: true,
+    blurb: 'test4（按比例缩小）：链溢出到第二个区，a↔b 跨区成环。跨区的字段写被屏障记进对方区的 rset；疏散时它们是"额外根"。' },
+  S3: { name: 'S3 remembered set 杀手', toy: true,
+    blurb: 'test8：x 只被 old 区里的 p->tail 引用。屏障把槽位 &p->tail 记进 eden 区的 rset，young GC 才知道要去改写它。' },
+  S4: { name: 'S4 Garbage-First', toy: true,
+    blurb: 'test6（按比例缩小）：一个半死的 old 区和一个全满的 old 区。mixed 停顿只挑"最脏"的那个，满区纹丝不动。' },
+  S5: { name: 'S5 CSET 预算', toy: true,
+    blurb: 'test7（按比例缩小）：三个同样脏的区。每次 mixed 停顿最多疏散 CSET_BUDGET = 2 个区——停顿工作量有上界。' },
+  S6: { name: 'S6 收集梯子', toy: false,
+    blurb: 'test5（真实规模）：建链跨了多个区却零收集——满了只是换区。直到 free 区不足 2 个，梯子才触发 young GC，而且只搬活着的 599 个。' },
+  S7: { name: 'S7 perfTest', toy: false,
+    blurb: '1000 轮 × (push 20 / pop 20)：整个堆填满才收集，两次 young GC 各白手收回 15 个区（全是死区），一次 mixed 都不需要。' },
+  S8: { name: 'S8 堆耗尽', toy: false,
+    blurb: 'exhaustTest：一条比整个堆还大的活链。梯子跑到 young GC，发现活对象需要的目标区超过现有 free 区——诚实地拒绝。' },
+};
+
+/* An object's address is "region:slot". A copied object's corpse keeps
+   the address and becomes a FWD husk holding the new address. */
+function runScenario(scnId, buildId, opts) {
+  opts = opts || {};
+  const snapOn = opts.snap !== false;
+  const B = BUILDS[buildId], scn = SCENARIOS[scnId];
+  const RS = scn.toy ? RS_TOY : RS_REAL;
+  const S = { regs: [], heap: [], eden: -1, target: -1, stack: [],
+              young: 0, mixed: 0, regsEvacuated: 0, moved: 0 };
+  for (let r = 0; r < RC; r++) { S.regs.push({ type: 'FREE', used: 0, live: 0, rset: [] }); S.heap.push([]); }
+  const frames = [], log = [];
+  let phase = 'MUT', slots = [], cset = [], crashed = null, pending = null;
+  const detail = !!scn.toy;
+  const STOP = {};
+
+  const regionOf = a => +a.slice(0, a.indexOf(':'));
+  const slotOf = a => +a.slice(a.indexOf(':') + 1);
+  const at = a => S.heap[regionOf(a)][slotOf(a)];
+  const nm = a => a === null ? 'NULL' : at(a).name;
+  const clone = v => JSON.parse(JSON.stringify(v));
+  const freeRegions = () => S.regs.filter(g => g.type === 'FREE').length;
+  const liveRegions = () => S.regs.map((g, r) => g.type !== 'FREE' ? 'r' + r + ' ' + g.used + '/' + g.live : null)
+    .filter(Boolean).join('  ');
+
+  function snap(desc, x) {
+    if (!snapOn) return;
+    frames.push(Object.assign({
+      desc: desc, phase: phase, gcLine: null, outcome: null, crash: null,
+      regs: S.regs.map(g => ({ type: g.type, used: g.used, live: g.live, rset: g.rset.length })),
+      cset: cset.slice(), eden: S.eden, target: S.target, rs: RS,
+      heap: scn.toy ? clone(S.heap) : null,
+      stack: S.stack.slice(), slotList: slots.slice(),
+      young: S.young, mixed: S.mixed, regsEvacuated: S.regsEvacuated, moved: S.moved,
+      focus: [],
+    }, x || {}));
+  }
+  const dSnap = (desc, x) => { if (detail) snap(desc, x); };
+  function check(cond, msg) {
+    if (cond) return;
+    crashed = msg;
+    phase = 'CRASH';
+    snap('check(' + (cond ? 'true' : 'false') + ', "' + msg + '") 失败：打印消息并 exit(1)', { crash: msg });
+    throw STOP;
+  }
+
+  /* ---- Region table ---- */
+  function acquire(type) {
+    const r = S.regs.findIndex(g => g.type === 'FREE');
+    if (r < 0) return -1;
+    S.regs[r].type = type;
+    S.regs[r].used = 0;
+    S.regs[r].live = 0;
+    return r;
+  }
+  function rsetAdd(r, ref) {
+    if (S.regs[r].rset.some(e => e.stack !== undefined ? e.stack === ref.stack
+                                                      : e.obj === ref.obj && e.field === ref.field)) return;
+    S.regs[r].rset.push(ref);
+  }
+  const refLabel = r => r.stack !== undefined ? '&stack[' + r.stack + ']' : '&' + nm(r.obj) + '->' + r.field;
+  /* *slot. A husk's union holds the forward address, so reading its
+     head field yields that address (exactly what the C does). */
+  function slotGet(r) {
+    if (r.stack !== undefined) return S.stack[r.stack];
+    const o = at(r.obj);
+    return o.kind === 'FWD' && r.field === 'head' ? o.forward : o[r.field];
+  }
+  function slotSet(r, v) {
+    if (r.stack !== undefined) S.stack[r.stack] = v;
+    else at(r.obj)[r.field] = v;
+  }
+
+  /* ---- Mutator ---- */
+  function tick() { pending = (pending || 0) + 1; }
+  function flush(desc) {
+    const p = pending;
+    pending = null;
+    if (!p || !snapOn) return;
+    phase = 'MUT';
+    snap('mutator: ' + desc + ' —— 已用区：' + liveRegions() + '（free ' + freeRegions() + '）');
+  }
+  function ensureEden() {
+    if (S.eden >= 0 && S.regs[S.eden].used < RS) return false;
+    if (freeRegions() < 2) {           /* the ladder */
+      youngGC('ensureEden：eden 满了且 free 区 < 2');
+      while (freeRegions() < 2) {
+        const before = freeRegions();
+        mixedGC('free 区仍 < 2');
+        if (freeRegions() === before) check(false, 'Heap exhausted');
+      }
+    }
+    S.eden = acquire('EDEN');
+    check(S.eden >= 0, 'Heap exhausted');
+    return true;
+  }
+  function newObject(name, kind) {
+    const grabbed = ensureEden();
+    const a = S.eden + ':' + S.regs[S.eden].used++;
+    S.heap[S.eden][S.regs[S.eden].used - 1] = { name: name, kind: kind, marked: 0 };
+    return { addr: a, grabbed: grabbed, region: S.eden };
+  }
+  function pushInt(name, value) {
+    const o = newObject(name, 'INT');
+    at(o.addr).value = value;
+    S.stack.push(o.addr);
+    if (!detail) { tick(); return; }
+    phase = 'MUT';
+    snap('mutator: pushInt(' + value + ') → ' + name + ' @' + o.addr +
+         (o.grabbed ? '（eden 满了 → ensureEden 换新区 r' + o.region + '：纯簿记，不触发收集）' : ''), { focus: [o.addr] });
+  }
+  /* The write barrier: a cross-region store records the SLOT in the
+     target region's remembered set. */
+  function barrier(pair, field, value) {
+    if (!B.rset) return '（RSET_OFF：裸写，不记录）';
+    if (value !== null && regionOf(value) !== regionOf(pair)) {
+      rsetAdd(regionOf(value), { obj: pair, field: field });
+      return '（跨区：槽位 &' + nm(pair) + '->' + field + ' 记入 r' + regionOf(value) + ' 的 rset）';
+    }
+    return '';
+  }
+  function pushPair(name) {
+    const o = newObject(name, 'PAIR'), p = at(o.addr);
+    p.tail = S.stack.pop();
+    p.head = S.stack.pop();
+    const n1 = barrier(o.addr, 'tail', p.tail), n2 = barrier(o.addr, 'head', p.head);
+    S.stack.push(o.addr);
+    if (!detail) { tick(); return; }
+    phase = 'MUT';
+    snap('mutator: pushPair → ' + name + ' @' + o.addr + '：head = ' + nm(p.head) + '，tail = ' + nm(p.tail) +
+         (o.grabbed ? '（换新区 r' + o.region + '，不收集）' : '') +
+         (n1 || n2 ? ' —— 写屏障' + [n2, n1].filter(Boolean).join('，') : ''), { focus: [o.addr] });
+  }
+  function pop() { S.stack.pop(); if (!detail) tick(); }
+  function push(a) { S.stack.push(a); }
+  function setField(pair, field, value) {
+    const note = barrier(pair, field, value);
+    at(pair)[field] = value;
+    phase = 'MUT';
+    snap('mutator: objectSet' + (field === 'head' ? 'Head' : 'Tail') + '(' + nm(pair) + ', ' + nm(value) + ') ' +
+         (note || '（同区或屏障未触发：不记录）'), { focus: [pair, value] });
+  }
+
+  /* ---- Census / evacuation / pauses ---- */
+  function census() {
+    const work = S.stack.slice();
+    while (work.length > 0) {
+      const a = work.pop();
+      if (a === null) continue;
+      const o = at(a);
+      if (o.marked) continue;
+      o.marked = 1;
+      if (o.kind === 'PAIR') { work.push(o.head); work.push(o.tail); }
+    }
+    for (let r = 0; r < RC; r++) {
+      S.regs[r].live = 0;
+      for (let j = 0; j < S.regs[r].used; j++) if (S.heap[r][j].marked) S.regs[r].live++;
+    }
+  }
+  function freeDeadRegions() {
+    const retired = [];
+    for (let r = 0; r < RC; r++) {
+      const g = S.regs[r];
+      if (g.type === 'FREE') continue;
+      if (g.used > 0 && g.live === 0) {
+        g.type = 'FREE'; g.used = 0; g.rset = [];
+        if (S.eden === r) S.eden = -1;
+        S.regsEvacuated++;
+        retired.push(r);
+      }
+    }
+    return retired;
+  }
+  function copyIntoOld(a) {
+    if (S.target < 0 || S.regs[S.target].used === RS) {
+      S.target = acquire('OLD');
+      check(S.target >= 0, 'Heap exhausted during evacuation.');
+      dSnap('copyIntoOld：没有目标区（或已满）→ 取一个 free 区 r' + S.target + ' 作 old 目标区');
+    }
+    const t = S.target, i = S.regs[t].used++;
+    S.heap[t][i] = Object.assign({}, at(a));
+    S.heap[t][i].marked = 0;
+    return t + ':' + i;
+  }
+  function evacuateCset() {
+    slots = [];
+    const seedRoots = [];
+    for (let i = 0; i < S.stack.length; i++)
+      if (S.stack[i] !== null && cset[regionOf(S.stack[i])]) { slots.push({ stack: i }); seedRoots.push('&stack[' + i + ']'); }
+    const seedRset = [];
+    for (let r = 0; r < RC; r++) {
+      if (!cset[r]) continue;
+      for (const e of S.regs[r].rset) { slots.push(e); seedRset.push(refLabel(e)); }
+    }
+    dSnap('种子：cset 区里的栈根 [' + (seedRoots.join(' ') || '无') + '] + cset 区的 rset 条目 [' +
+          (seedRset.join(' ') || '无') + '] —— 存的是槽位（Object**），不是对象');
+    let moved = 0;
+    const dropped = [];
+    while (slots.length > 0) {
+      const ref = slots.pop(), a = slotGet(ref);
+      if (a === null) { dSnap('弹出 ' + refLabel(ref) + '：NULL → 跳过'); continue; }
+      if (!cset[regionOf(a)]) { dSnap('弹出 ' + refLabel(ref) + '：指向 ' + nm(a) + '（r' + regionOf(a) + '，不在 cset）→ 不归本次停顿管，跳过'); continue; }
+      const o = at(a);
+      if (B.filter && !o.marked) {
+        dropped.push(o.name);
+        dSnap('弹出 ' + refLabel(ref) + '：' + o.name + ' 未标记 —— 是垃圾。死主人留下的陈旧 rset 条目指向它：丢弃，不跟随（"RSet 条目只是提示，标记才是真相"）', { focus: [a] });
+        continue;
+      }
+      if (o.kind === 'FWD') {
+        slotSet(ref, o.forward);
+        dSnap('弹出 ' + refLabel(ref) + '：' + o.name + ' 已是 husk → *slot = forward，改写为 ' + o.forward, { focus: [a, o.forward] });
+        continue;
+      }
+      const copy = copyIntoOld(a);
+      moved++;
+      o.kind = 'FWD';
+      o.forward = copy;
+      slotSet(ref, copy);
+      let routing = '';
+      if (at(copy).kind === 'PAIR') {
+        for (const f of ['head', 'tail']) {
+          const t = at(copy)[f];
+          if (t === null) continue;
+          if (cset[regionOf(t)]) { slots.push({ obj: copy, field: f }); routing += '；&copy->' + f + ' 指向 cset 内 → 入 worklist'; }
+          else { rsetAdd(regionOf(t), { obj: copy, field: f }); routing += '；&copy->' + f + ' 离开 cset（r' + regionOf(t) + '）→ 重新登记进目标区的 rset'; }
+        }
+      }
+      dSnap('弹出 ' + refLabel(ref) + '：首次访问 ' + o.name + ' @' + a + ' → 复制到 ' + copy + '（标记清零）；旧副本变 husk，槽位改写' + routing,
+            { focus: [a, copy] });
+    }
+    const freed = [];
+    for (let r = 0; r < RC; r++) {
+      if (cset[r]) {
+        S.regs[r].type = 'FREE'; S.regs[r].used = 0; S.regs[r].live = 0; S.regs[r].rset = [];
+        if (S.eden === r) S.eden = -1;
+        freed.push('r' + r);
+      } else {
+        for (let j = 0; j < S.regs[r].used; j++) S.heap[r][j].marked = 0;
+      }
+    }
+    return { moved: moved, dropped: dropped, freed: freed };
+  }
+  function censusFrames(via, kind) {
+    flush(pending ? (pending + ' 次分配之后') : null);
+    S.target = -1;
+    if (kind === 'young') S.young++; else S.mixed++;
+    phase = 'CENSUS';
+    snap((via ? via + ' → ' : '') + kind + 'GC() ① census：从根标记（gc1 式 worklist），标记位留存；逐区统计 live —— ' + liveRegions());
+    census();
+    const retired = freeDeadRegions();
+    phase = 'SELECT';
+    snap(kind + 'GC() ② freeDeadRegions：' + (retired.length
+      ? '纯死区 ' + retired.map(r => 'r' + r).join('、') + ' 直接退役 —— 不用疏散，零复制成本（regionsEvacuated +' + retired.length + '）'
+      : '没有纯死区可退役'));
+  }
+  function youngGC(via) {
+    censusFrames(via, 'young');
+    cset = S.regs.map(g => g.type === 'EDEN' && g.live > 0);
+    let regions = 0, live = 0;
+    for (let r = 0; r < RC; r++) if (cset[r]) { regions++; live += S.regs[r].live; }
+    const need = Math.ceil(live / RS);
+    check(freeRegions() >= need, 'Heap exhausted: young needs target regions');
+    const list = cset.map((v, r) => v ? 'r' + r : null).filter(Boolean);
+    snap('youngGC() ③ cset = 所有存活的 eden 区 [' + list.join(' ') + ']：活对象 ' + live +
+         ' 个，需要 ' + need + ' 个目标区，现有 free ' + freeRegions() + ' 个 ✓');
+    phase = 'EVAC';
+    const ev = evacuateCset();
+    S.regsEvacuated += regions;
+    S.moved += ev.moved;
+    cset = [];
+    const line = 'Young GC: evacuated ' + ev.moved + ' objects.';
+    log.push(line);
+    phase = 'DONE';
+    snap(line + ' —— ' + ev.freed.join('、') + ' 置回 free（rset 清空），其余区清标记位' +
+         (ev.dropped.length ? '；丢弃陈旧种子指向的垃圾 ' + ev.dropped.length + ' 个' : '') + '；累计搬 ' + S.moved + ' 个', { gcLine: line });
+  }
+  function mixedGC(via) {
+    censusFrames(via, 'mixed');
+    const picks = [];
+    let live = 0;
+    for (let pick = 0; pick < BUDGET; pick++) {
+      let best = -1;
+      const cand = [];
+      for (let r = 0; r < RC; r++) {
+        const g = S.regs[r];
+        if (g.type !== 'OLD') continue;
+        if (g.live === RS) { cand.push('r' + r + ' 满(跳过)'); continue; }
+        if (picks.indexOf(r) >= 0) continue;
+        cand.push('r' + r + ' live ' + g.live);
+        if (best < 0 || g.live < S.regs[best].live) best = r;
+      }
+      if (best < 0) break;
+      const need = Math.ceil((live + S.regs[best].live) / RS);
+      if (need > freeRegions()) { snap('拣选：再取 r' + best + ' 需要 ' + need + ' 个目标区，超过 free ' + freeRegions() + ' → 停止拣选'); break; }
+      picks.push(best);
+      live += S.regs[best].live;
+      snap('Garbage-First 第 ' + picks.length + ' 拣：候选 [' + cand.join('，') + '] → 最脏的是 r' + best +
+           '（live 最少 ' + S.regs[best].live + '）；预算检查：需要 ' + need + ' 个目标区 ≤ free ' + freeRegions() + ' ✓');
+    }
+    cset = S.regs.map((g, r) => picks.indexOf(r) >= 0);
+    phase = 'EVAC';
+    const ev = evacuateCset();
+    S.regsEvacuated += picks.length;
+    S.moved += ev.moved;
+    cset = [];
+    const line = 'Mixed GC: evacuated ' + picks.length + ' region(s), ' + ev.moved + ' objects.';
+    log.push(line);
+    phase = 'DONE';
+    snap(line + ' —— 本次停顿只碰了 ' + picks.length + ' 个区（CSET_BUDGET = ' + BUDGET + '），其余 old 区原地不动；累计搬 ' + S.moved + ' 个',
+         { gcLine: line });
+  }
+  function chain(prefix, pairs) {           /* 1 + 2*pairs objects: pushInt, then pairs × (pushInt, pushPair) */
+    pushInt(prefix + 'n', 0);
+    for (let i = 1; i <= pairs; i++) { pushInt(prefix + 'i' + i, i); pushPair(prefix + 'p' + i); }
+  }
+
+  /* ---- Scenario scripts (the C tests, op for op) ---- */
+  try {
+    if (scnId === 'S1') {                    /* test3 */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+      pushInt('n3', 3); pushInt('n4', 4); pushPair('b');
+      pushPair('c');
+      youngGC();
+      const outer = S.stack[S.stack.length - 1];
+      check(at(at(outer).tail).kind === 'PAIR', 'Inner pair should survive.');
+      check(at(at(at(outer).tail).tail).value === 4, 'Leaf values should survive.');
+    } else if (scnId === 'S2') {             /* test4, scaled */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+      pushInt('n0', 0);
+      for (let i = 1; i <= 3; i++) { pushInt('c' + i, i); pushPair('p' + i); }
+      pushInt('n7', 7); pushInt('n8', 8); pushPair('b');
+      setField(S.stack[0], 'tail', S.stack[S.stack.length - 1]);     /* a->tail = b */
+      setField(S.stack[S.stack.length - 1], 'tail', S.stack[0]);     /* b->tail = a */
+      youngGC();
+      const pair = S.stack[S.stack.length - 1];
+      check(at(at(pair).tail).tail === pair, 'Cycle should close across regions.');
+    } else if (scnId === 'S3') {             /* test8, scaled: P's 3 + a 5-object chain fill one region */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('P');
+      pushInt('n0', 0);
+      for (let i = 1; i <= 2; i++) { pushInt('c' + i, i); pushPair('p' + i); }
+      youngGC();
+      const p = S.stack[0];
+      pushInt('x', 42);
+      setField(p, 'tail', S.stack[S.stack.length - 1]);
+      pop();
+      youngGC();
+      pushInt('seven', 7);                   /* reuses the freed eden region's slot 0 */
+      check(at(at(p).tail).value === 42, 'Cross-region edge should survive via rset.');
+    } else if (scnId === 'S4') {             /* test6, scaled */
+      chain('a', 2);                         /* 5 objects; one hop keeps 3 live */
+      youngGC();
+      const top = S.stack[S.stack.length - 1], mid = at(top).head;
+      pop(); push(mid);
+      pushInt('m', -1);
+      chain('b', 3);                         /* 1 + 7 = 8: the second old region is full */
+      youngGC();
+      const cleanBefore = S.stack[S.stack.length - 1], midBefore = S.stack[0];
+      mixedGC();
+      check(S.stack[S.stack.length - 1] === cleanBefore, 'A full region must not move.');
+      check(S.stack[0] !== midBefore, "The dirty region's live set must move.");
+      check(at(S.stack[0]).kind === 'PAIR', 'The moved object is intact.');
+    } else if (scnId === 'S5') {             /* test7, scaled: three equally dirty old regions */
+      for (let c = 0; c < 3; c++) {
+        chain(String(c), 2);                 /* 5 objects each; one hop keeps 3 live */
+        youngGC();
+        const top = S.stack[S.stack.length - 1], mid = at(top).head;
+        pop(); push(mid);
+      }
+      const before = S.regsEvacuated;
+      mixedGC();
+      check(S.regsEvacuated - before === BUDGET, 'A mixed pause evacuates at most CSET_BUDGET regions.');
+      mixedGC();
+      check(S.regsEvacuated - before === 2 * BUDGET, 'Every mixed pause is bounded by CSET_BUDGET.');
+    } else if (scnId === 'S6') {             /* test5, real scale */
+      chain('a', 767);                       /* 1535 objects, regions 0-2 */
+      flush('建链 1535 个对象，跨 r0–r2 三个 eden 区 —— 换了 2 次区，零收集');
+      check(S.young === 0, 'Region grabs must not collect.');
+      check(S.mixed === 0, 'No mixed collection either.');
+      for (let i = 768; i < 3836; i++) {
+        pushInt('i' + i, i); pushPair('p' + i);
+        if (i === 2047) flush('继续建链：累计 ' + (1 + 2 * 2047) + ' 个对象，跨 5 个区 —— 仍然零收集');
+      }
+      flush('链共 7671 个对象，占满 15 个区（free 只剩 1）—— 从头到尾没有触发过收集');
+      let mid = S.stack[S.stack.length - 1];
+      for (let i = 0; i < 3536; i++) mid = at(mid).head;   /* keep the last 299 pairs */
+      pop(); push(mid);
+      phase = 'MUT';
+      snap('mutator: pop 再 push(mid) —— 只保留链尾 299 对（存活 599 个），其余 7000 多个对象成为垃圾');
+      for (let i = 0; i < 10; i++) { pushInt('g' + i, i); pop(); }
+      check(S.young === 1, 'The ladder should fire one young GC.');
+      check(S.mixed === 0, 'Young alone freed enough regions.');
+      check(S.moved === 599, 'Young should move only the live set.');
+      let object = S.stack[S.stack.length - 1], seen = 0;
+      while (at(object).kind === 'PAIR') { object = at(object).head; seen++; }
+      check(seen === 299, 'Suffix links should be intact.');
+      check(at(object).value === 0, 'Suffix end should be intact.');
+    } else if (scnId === 'S7') {             /* perfTest */
+      for (let i = 0; i < 1000; i++) {
+        for (let j = 0; j < 20; j++) pushInt('i' + i + '_' + j, i);
+        for (let k = 0; k < 20; k++) pop();
+        if (i === 383) flush('perfTest：前 384 轮，累计分配 ' + 20 * 384 + ' 个短命 int，填满 15 个区');
+      }
+      flush('perfTest 结束');
+      const line = S.young + ' young GCs, ' + S.mixed + ' mixed GCs, ' + S.regsEvacuated +
+                   ' regions evacuated, ' + S.moved + ' objects moved.';
+      log.push(line);
+      phase = 'DONE';
+      snap(line + ' —— perfTest 打印的最终统计', { gcLine: line });
+      check(S.young === 2, 'The ladder fires exactly twice.');
+      check(S.mixed === 0, 'Young alone should sustain churn.');
+    } else if (scnId === 'S8') {             /* exhaustTest */
+      pushInt('n', 0);
+      for (let i = 1; i < 4100; i++) {
+        pushInt('i' + i, i); pushPair('p' + i);
+        if (i === 3839) flush('建一条全活的链：已分配 ' + (1 + 2 * 3839) + ' 个对象，占满 15 个区（free 只剩 1）');
+      }
+      flush('继续建链');
+      check(false, 'ERROR: exhaustion was not caught.');
+    }
+  } catch (e) {
+    if (e !== STOP) throw e;
+  }
+
+  /* ---- Outcome ---- */
+  const last = log[log.length - 1];
+  let outcome;
+  const ev = (n, m) => 'Young GC: evacuated ' + n + ' objects.';
+  if (scnId === 'S3') {
+    outcome = crashed
+      ? { kind: 'CRASH',
+          text: 'LOST OBJECT! —— 没有 rset：young GC 不知道 p->tail 指着 eden 区的 x，x 随整个 eden 区一起被回收；槽位被 pushInt(7) 复用，p->tail 读到 7',
+          evidence: 'gc7_bo（-DRSET_OFF）的 Test 8："Young GC: evacuated 512 objects." → "Young GC: evacuated 0 objects." → "Cross-region edge should survive via rset."，退出码 1' }
+      : { kind: 'OK',
+          text: 'x 只被 old 区的 p->tail 引用 —— 屏障记下的槽位让 young GC 找到并搬走了它：p->tail->value == 42',
+          evidence: 'gc7_regions 的 Test 8："Young GC: evacuated 512 objects." → "Young GC: evacuated 1 objects."（"Cross-region edge should survive via rset."）' };
+  } else if (scnId === 'S6' && crashed) {
+    outcome = { kind: 'CRASH',
+      text: '陈旧种子拖动了 2 个垃圾：搬了 ' + last.replace('Young GC: evacuated ', '').replace(' objects.', '') + ' 个而不是 599 个',
+      evidence: 'gc7_regions.c 删掉 evacuateCset 里 rset 种子循环中的 `if (!object->marked) continue;`（标记过滤）后重编——仓库未收录的临时构建："Young GC: evacuated 601 objects." → "Young should move only the live set."，退出码 1；algorithms.md 记为"census 599 vs 搬移 601"' };
+  } else if (scnId === 'S8') {
+    outcome = { kind: 'CRASH',
+      text: 'HEAP EXHAUSTED —— 7681 个对象全是活的，疏散它们需要的目标区超过现有的 1 个 free 区：诚实拒绝，而不是悄悄丢数据',
+      evidence: 'gc7_overflow（-DEXHAUST_TEST）："Exhaust Test: a fully-live heap is honestly refused." → "Heap exhausted: young needs target regions"，退出码 1' };
+  } else if (scnId === 'S1') {
+    outcome = { kind: 'OK', text: '7 个存活对象作为单个闭包搬进 old 区 r1，eden 区整区回收 —— 复制成本只跟活集走',
+      evidence: 'gc7_regions 的 Test 3："Young GC: evacuated 7 objects."' };
+  } else if (scnId === 'S2') {
+    outcome = { kind: 'OK', text: '跨区环两端各在对方区的 rset 里留了槽位；疏散把它们当额外根，11 个存活对象全部搬走、环仍然闭合（n2、n8 是尸体，零成本）',
+      evidence: 'gc7_regions 的 Test 4（REGION_SIZE = 512）："Young GC: evacuated 515 objects."（"Cycle should close across regions."）—— 本页按比例缩到每区 8 槽' };
+  } else if (scnId === 'S4') {
+    outcome = { kind: 'OK', text: 'mixed 停顿只挑了半死的 r1（live 3 / used 5），全满的 r2 纹丝不动 —— 这就是 Garbage-First',
+      evidence: 'gc7_regions 的 Test 6（每区 512 槽）："Mixed GC: evacuated 1 region(s), 255 objects."（"A full region must not move."）' };
+  } else if (scnId === 'S5') {
+    outcome = { kind: 'OK', text: '两次 mixed 停顿各疏散 2 个区 = CSET_BUDGET：每次停顿的工作量有上界，堆再大也一样',
+      evidence: 'gc7_regions 的 Test 7："Mixed GC: evacuated 2 region(s), 510 objects." → "Mixed GC: evacuated 2 region(s), 765 objects."（"Every mixed pause is bounded by CSET_BUDGET."）' };
+  } else if (scnId === 'S6') {
+    outcome = { kind: 'OK', text: '跨 15 个区的分配全程零收集；梯子触发的那次 young GC 白手退役 13 个纯死区，只搬了活着的 599 个对象',
+      evidence: 'gc7_regions 的 Test 5："Young GC: evacuated 599 objects."（"Region grabs must not collect." / "Young should move only the live set."）' };
+  } else {
+    outcome = { kind: 'OK', text: '整堆填满才收集；两次 young GC 面对的全是纯死区，零复制就收回 15 个区，mixed 一次都没用上',
+      evidence: 'gc7_regions 的 perfTest 实测："' + last + '"' };
+  }
+  if (snapOn && frames.length) {
+    if (crashed) frames[frames.length - 1].outcome = outcome;
+    else {
+      phase = 'END';
+      snap(SCENARIOS[scnId].name + ' 结局 —— ' + last, { outcome: outcome });
+    }
+  }
+  return { frames: frames, log: log, crash: crashed, outcome: outcome };
+}
+
+function runSelfTest(out) {
+  let pass = 0, fail = 0;
+  const lines = [];
+  const t = (cond, msg) => { cond ? pass++ : fail++;
+    lines.push((cond ? 'PASS' : 'FAIL') + ' ' + msg); };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const Y = n => 'Young GC: evacuated ' + n + ' objects.';
+  const M = (k, n) => 'Mixed GC: evacuated ' + k + ' region(s), ' + n + ' objects.';
+
+  // Lines marked "C" are transcribed from gc7_regions / gc7_bo / gc7_overflow;
+  // the scaled scenarios (8-slot regions) run the same op sequences.
+  let r = runScenario('S1', 'final');
+  t(!r.crash && eq(r.log, [Y(7)]), 'S1 输出 == C 的 Test 3："Young GC: evacuated 7 objects."');
+  r = runScenario('S2', 'final');
+  t(!r.crash && eq(r.log, [Y(11)]), 'S2 跨区环：11 个存活者全搬走、环闭合（C 的 Test 4 为 515）');
+  const cyc = r.frames[r.frames.length - 1];
+  t(cyc.stack.length === 3 && at2(cyc, at2(cyc, cyc.stack[2]).tail).tail === cyc.stack[2], 'S2 疏散后 pair->tail->tail == pair');
+
+  r = runScenario('S3', 'final');
+  t(!r.crash && eq(r.log, [Y(8), Y(1)]), 'S3 开屏障 == C 的 Test 8：第二行 "Young GC: evacuated 1 objects." 逐字一致');
+  r = runScenario('S3', 'rsetOff');
+  t(r.crash === 'Cross-region edge should survive via rset.' && eq(r.log, [Y(8), Y(0)]),
+    'S3/RSET_OFF == gc7_bo："…evacuated 0 objects." 后 "Cross-region edge should survive via rset."');
+
+  r = runScenario('S4', 'final');
+  t(!r.crash && eq(r.log, [Y(5), Y(8), M(1, 3)]),
+    'S4 == gc7_regions.c 以 REGION_SIZE=8 构建的实测输出（正式版 Test 6：511 / 512 / 1 区 255 个）');
+  r = runScenario('S5', 'final');
+  t(!r.crash && eq(r.log, [Y(5), Y(5), Y(5), M(2, 6), M(2, 9)]),
+    'S5 == gc7_regions.c 以 REGION_SIZE=8 构建的实测输出（正式版 Test 7：511×3 / 2 区 510 / 2 区 765）');
+
+  r = runScenario('S6', 'final');
+  t(!r.crash && eq(r.log, [Y(599)]), 'S6 == C 的 Test 5："Young GC: evacuated 599 objects."');
+  const g = r.frames.find(f => f.gcLine === Y(599));
+  t(g.regsEvacuated === 15 && g.moved === 599 && freeOf(g) === 14, 'S6 退役 13 个纯死区 + 疏散 2 个存活 eden 区（共 15），只搬 599 个');
+  r = runScenario('S6', 'nofilt');
+  t(r.crash === 'Young should move only the live set.' && eq(r.log, [Y(601)]),
+    'S6/种子不过滤 == 临时构建："Young GC: evacuated 601 objects." 后 "Young should move only the live set."');
+
+  r = runScenario('S7', 'final');
+  t(!r.crash && eq(r.log, [Y(0), Y(0), '2 young GCs, 0 mixed GCs, 30 regions evacuated, 0 objects moved.']),
+    'S7 == C 的 perfTest：2 young GCs, 0 mixed GCs, 30 regions evacuated, 0 objects moved.');
+  r = runScenario('S8', 'final');
+  t(r.crash === 'Heap exhausted: young needs target regions' && r.log.length === 0,
+    'S8 == gc7_overflow："Heap exhausted: young needs target regions"');
+
+  lines.push('== ' + pass + ' passed, ' + fail + ' failed ==');
+  if (out) out(lines.join('\n'));
+  return { pass: pass, fail: fail, lines: lines };
+}
+function at2(f, a) { return f.heap[+a.slice(0, a.indexOf(':'))][+a.slice(a.indexOf(':') + 1)]; }
+function freeOf(f) { return f.regs.filter(g => g.type === 'FREE').length; }
+</script>
+
+<script>
+// ---- UI (all DOM references live below this line) ----
+const PHASE = { MUT: 'mutator', CENSUS: '① census', SELECT: '② 选区', EVAC: '③ 疏散',
+                DONE: 'GC 输出', CRASH: 'exit(1)', END: '结局' };
+let cur = { scn: 'S1', build: 'final', run: null, idx: 0, timer: null };
+
+function rebuild() {
+  cur.run = runScenario(cur.scn, cur.build);
+  cur.idx = Math.min(cur.idx, cur.run.frames.length - 1);
+  document.getElementById('blurb').textContent = SCENARIOS[cur.scn].blurb;
+  render();
+}
+function render() {
+  const f = cur.run.frames[cur.idx];
+  drawGrid(f);
+  drawTallies(f);
+  drawSide(f);
+  document.getElementById('narr').textContent =
+    (cur.idx + 1) + '/' + cur.run.frames.length + '  ' + f.desc;
+  const b = document.getElementById('banner');
+  if (f.outcome) {
+    b.style.display = 'block';
+    b.className = f.outcome.kind === 'CRASH' ? 'crash' : 'ok';
+    b.textContent = (f.outcome.kind === 'CRASH' ? '\u2718 ' : '\u2714 ') + f.outcome.text +
+      ' \u2014\u2014 C 证据：' + f.outcome.evidence;
+  } else b.style.display = 'none';
+  syncButtons();
+}
+const nmOf = (f, a) => a === null ? 'NULL' : (f.heap ? at2(f, a).name : String(a));
+
+function drawGrid(f) {
+  let h = '';
+  for (let r = 0; r < RC; r++) {
+    const g = f.regs[r];
+    const cls = 'reg ' + g.type + (f.cset[r] ? ' cset' : '') + (f.target === r ? ' tgt' : '') +
+      (f.phase === 'EVAC' && f.cset[r] ? ' hot' : '');
+    h += '<div class="' + cls + '"><div class="rhead"><b>r' + r + '</b><span class="role">' + g.type +
+      '</span><span>used ' + g.used + '</span><span>live ' + g.live + '</span><span>rset ' + g.rset + '</span></div>';
+    if (f.heap) {
+      h += '<div class="rslots">';
+      for (let j = 0; j < f.rs; j++) {
+        const a = r + ':' + j, o = g.type === 'FREE' ? null : f.heap[r][j];   /* a free region holds nothing */
+        if (!o) { h += '<div class="rsl empty"><i>' + j + '</i></div>'; continue; }
+        const c = 'rsl' + (o.marked ? ' on' : '') + (o.kind === 'FWD' ? ' fwd' : '') +
+          (f.stack.indexOf(a) >= 0 ? ' root' : '') + (f.focus.indexOf(a) >= 0 ? ' hot' : '');
+        h += '<div class="' + c + '" title="' + o.name + (o.kind === 'INT' ? ' = ' + o.value : '') + '">' +
+          (o.kind === 'FWD' ? '\u2192' + o.forward : o.name) + '<i>' + j + '</i></div>';
+      }
+      h += '</div>';
+    } else {
+      h += '<div class="rbar"><u style="width:' + (100 * g.used / f.rs) + '%"></u>' +
+        '<b style="width:' + (100 * g.live / f.rs) + '%"></b></div>';
+    }
+    h += '</div>';
+  }
+  document.getElementById('grid').innerHTML = h;
+}
+function drawTallies(f) {
+  const free = f.regs.filter(g => g.type === 'FREE').length;
+  const stat = (k, v) => '<div class="stat"><small>' + k + '</small><b>' + v + '</b></div>';
+  document.getElementById('tallies').innerHTML =
+    stat('young GC', f.young) + stat('mixed GC', f.mixed) + stat('regions evacuated', f.regsEvacuated) +
+    stat('objects moved', f.moved) + stat('free 区', free + ' / ' + RC) +
+    stat('eden', f.eden < 0 ? '（无）' : 'r' + f.eden) + stat('复制目标区', f.target < 0 ? '（无）' : 'r' + f.target);
+}
+function drawSide(f) {
+  document.getElementById('vmstack').innerHTML = f.stack.length
+    ? f.stack.map((a, i) => '<span class="cell' + (f.focus.indexOf(a) >= 0 ? ' hot' : '') +
+        (i === f.stack.length - 1 ? ' top' : '') + '">' + nmOf(f, a) + ' <small>' + a + '</small></span>').join('') +
+      '<span class="empty">← 栈顶</span>'
+    : '<span class="empty">（空）</span>';
+  const rs = [];
+  f.regs.forEach((g, r) => { if (g.rset) rs.push('r' + r + '：' + g.rset + ' 个槽位'); });
+  document.getElementById('remset').innerHTML = f.heap
+    ? f.regs.map((g, r) => g.rset ? '<span class="cell rem' + (f.cset[r] ? ' top' : '') + '">r' + r + ' ← ' + g.rset + '</span>' : '').join('') || '<span class="empty">（全空）</span>'
+    : (rs.length ? '<span class="empty">' + rs.join(' · ') + '</span>' : '<span class="empty">（全空）</span>');
+  document.getElementById('slots').innerHTML = f.slotList.length
+    ? f.slotList.slice().reverse().map((s, i) => '<span class="cell' + (i === 0 ? ' top' : '') + '"><small>' +
+        (s.stack !== undefined ? '&stack[' + s.stack + ']' : '&' + nmOf(f, s.obj) + '->' + s.field) + '</small></span>').join('') +
+      '<span class="empty">← 下一个弹出</span>'
+    : '<span class="empty">（空）</span>';
+  const st = document.getElementById('phase');
+  st.textContent = PHASE[f.phase];
+  st.className = 'phase ' + f.phase;
+}
+
+function syncButtons() {
+  for (const id of Object.keys(SCENARIOS))
+    document.getElementById('scn-' + id).classList.toggle('on', cur.scn === id);
+  for (const id of Object.keys(BUILDS))
+    document.getElementById('bld-' + id).className = cur.build === id ? (id === 'final' ? 'on' : 'bad') : '';
+  document.getElementById('btn-step').disabled = cur.idx >= cur.run.frames.length - 1;
+  document.getElementById('btn-back').disabled = cur.idx <= 0;
+}
+function stopPlay() {
+  if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
+}
+function step() { cur.idx = Math.min(cur.idx + 1, cur.run.frames.length - 1); render(); }
+function back() { cur.idx = Math.max(cur.idx - 1, 0); render(); }
+function skipPhase() {     /* jump to the next frame of a different phase */
+  const p = cur.run.frames[cur.idx].phase;
+  const j = cur.run.frames.findIndex((f, i) => i > cur.idx && f.phase !== p);
+  cur.idx = j < 0 ? cur.run.frames.length - 1 : j;
+  render();
+}
+function play() {
+  if (cur.timer) { stopPlay(); return; }
+  cur.timer = setInterval(() => {
+    if (cur.idx >= cur.run.frames.length - 1) { stopPlay(); return; }
+    step();
+  }, 700);
+}
+
+document.querySelectorAll('[id^=scn-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.scn = b.id.slice(4); cur.idx = 0; rebuild(); });
+document.querySelectorAll('[id^=bld-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.build = b.id.slice(4); cur.idx = 0; rebuild(); });
+document.getElementById('btn-step').onclick = () => { stopPlay(); step(); };
+document.getElementById('btn-back').onclick = () => { stopPlay(); back(); };
+document.getElementById('btn-skip').onclick = () => { stopPlay(); skipPhase(); };
+document.getElementById('btn-reset').onclick = () => { stopPlay(); cur.idx = 0; render(); };
+document.getElementById('btn-play').onclick = play;
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') { stopPlay(); step(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { stopPlay(); back(); e.preventDefault(); }
+  else if (e.key === ' ') { play(); e.preventDefault(); }
+});
+
+if (location.search.indexOf('selftest') >= 0) {
+  /* Diagnostic mode: no interactive run is built (cur.run stays null),
+     so the controls stay hidden rather than armed and crashing. */
+  document.querySelectorAll('.controls').forEach(c => c.style.display = 'none');
+  runSelfTest(s => { document.getElementById('selftest').textContent = s; });
+  document.getElementById('selftest').style.display = 'block';
+} else {
+  rebuild();
+}
+</script>
+</body>
+</html>

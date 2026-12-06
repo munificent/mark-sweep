@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>引用计数与收环 —— 计数的对偶、三步存入法与 Bacon 试删除（gc9 / gc10）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 24px;
+         color: #222; background: #fff; max-width: 1010px; }
+  h1 { font-size: 22px; }
+  h3 { font-size: 13px; margin: 10px 0 4px; color: #555; }
+  #blurb { color: #555; min-height: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+              margin: 6px 0; }
+  .controls span { color: #555; font-size: 13px; }
+  .controls .gap { width: 14px; }
+  button { padding: 5px 10px; border: 1px solid #bbb; border-radius: 6px;
+           background: #fff; cursor: pointer; font-size: 13px; }
+  button.on { background: #272b30; color: #fff; border-color: #272b30; }
+  button.off { background: #c0392b; color: #fff; border-color: #c0392b; }
+  button.bad { background: #b0743a; color: #fff; border-color: #b0743a; }
+  button:disabled { opacity: .4; cursor: default; }
+  #banner { display: none; padding: 10px 14px; border-radius: 8px; margin: 8px 0;
+            font-weight: 600; }
+  #banner.ok { background: #e6f4ea; color: #1e6b34; border: 1px solid #1e6b34; }
+  #banner.crash { background: #fdecea; color: #a1251c; border: 1px solid #a1251c; }
+  #banner.warn { background: #fff6d6; color: #7a5800; border: 1px solid #c99700; }
+  .phase { display: inline-block; padding: 3px 10px; border-radius: 12px;
+           font-size: 13px; font-weight: 600; }
+  .phase.MUT { background: #eee; color: #555; }
+  .phase.CC1 { background: #8a8a8a; color: #fff; }
+  .phase.CC2 { background: #2a6fd6; color: #fff; }
+  .phase.CC3 { background: #7a4fa3; color: #fff; }
+  .phase.CCFREE { background: #7a4fa3; color: #fff; }
+  .phase.CRASH { background: #c0392b; color: #fff; }
+  .phase.END { background: #272b30; color: #fff; }
+  #graph { border: 1px solid #ddd; border-radius: 8px; background: #fafafa; }
+  #bars { display: none; padding: 14px 16px; border: 1px solid #ddd; border-radius: 8px;
+          background: #fafafa; }
+  .brow { display: flex; align-items: center; gap: 12px; margin: 6px 0; font-size: 13px; }
+  .brow label { width: 190px; color: #555; }
+  .bar { position: relative; height: 16px; border: 1px solid #999; border-radius: 6px;
+         flex: 1; background: #fff; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: #6b8fbf; border-radius: 5px; }
+  .brow b { width: 110px; text-align: right; }
+  #tallies { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: flex-start; padding: 10px 14px;
+             border: 1px solid #ddd; border-radius: 8px; background: #fafafa; margin: 8px 0; }
+  .stat small { display: block; color: #666; font-size: 11px; }
+  .stat b { font-size: 16px; }
+  .row { display: flex; gap: 24px; align-items: flex-start; margin-top: 10px; flex-wrap: wrap; }
+  .panel { flex: 1; min-width: 280px; padding: 6px 12px 8px; border: 1px solid #ddd; border-radius: 8px;
+           background: #f4f6fa; font-size: 13px; line-height: 1.6; min-height: 44px; }
+  .chip { display: inline-block; padding: 1px 8px; margin: 2px; border-radius: 10px;
+          border: 1px solid #555; font-size: 12px; background: #fff; }
+  .chip.top { border-width: 2px; border-color: #2a6fd6; font-weight: 600; }
+  .chip.hot { background: #ffe9a8; }
+  .chip.gray { background: #c8c8c8; } .chip.black { background: #333; color: #fff; }
+  .chip.cand { background: #fbe9c9; border-color: #b07400; }
+  .chip.dead { text-decoration: line-through; color: #999; border-color: #ccc; }
+  .empty { color: #aaa; font-size: 13px; }
+  #checks { font-size: 13px; line-height: 1.6; }
+  .ok-line { color: #1e6b34; } .bad-line { color: #a1251c; font-weight: 600; }
+  .legend { color: #666; font-size: 12px; margin: 6px 0; }
+  #narr { margin-top: 10px; padding: 10px 12px; background: #f4f4f6;
+          border-radius: 8px; font-size: 14px; min-height: 20px; }
+  #narr.uaf { background: #fdecea; }
+  #selftest { background: #222; color: #7CFC00; padding: 12px; border-radius: 8px;
+              font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>引用计数与收环 —— 计数的对偶、三步存入法与 Bacon 试删除（gc9 / gc10）</h1>
+<p id="blurb"></p>
+<div class="controls">
+  <span>场景：</span><button id="scn-R1">R1 立即死亡</button>
+  <button id="scn-R2">R2 级联释放</button><button id="scn-R3">R3 共享引用</button>
+  <button id="scn-R4">R4 自赋值</button><button id="scn-R5">R5 环泄漏</button>
+  <button id="scn-R6">R6 千次覆写</button><button id="scn-R7">R7 perfTest</button>
+  <span class="gap"></span>
+  <button id="scn-C1" class="conly">C1 收环：清掉泄漏</button>
+  <button id="scn-C2" class="conly">C2 外部引用的岛</button>
+  <button id="scn-C3" class="conly">C3 嵌套环与挂件</button>
+  <button id="scn-C4" class="conly">C4 perfTest 收环</button>
+</div>
+<div class="controls">
+  <span>实现：</span><button id="impl-gc9">gc9 纯引用计数</button>
+  <button id="impl-gc10">gc10 引用计数 + 收环</button>
+  <span class="gap"></span>
+  <span>存入顺序：</span><button id="order-ok">retain → 换字段 → release</button>
+  <button id="order-relFirst">✗ release → retain → 换字段</button>
+  <button id="order-swapLast">✗ retain → release → 换字段</button>
+  <span class="gap"></span>
+  <span class="conly">scan-black：</span><button id="sb-1" class="conly">开（默认）</button>
+  <button id="sb-0" class="conly">NO_SCAN_BLACK（gc10_bo）</button>
+</div>
+<div class="controls">
+  <button id="btn-reset">⏮</button><button id="btn-back">◀</button>
+  <button id="btn-step">步进 ▶</button><button id="btn-skip">下一阶段 ⏭</button>
+  <button id="btn-play">自动 ▶▶</button>
+</div>
+<div id="banner"></div>
+<div id="graph"></div>
+<div id="bars"></div>
+<div class="legend">每个对象头上的圆徽是它的 <b>refCount</b>，应当正好等于指向它的箭头数（栈格和字段各算一条引用）·
+  黄框 = 当前步骤涉及的对象，橙色箭头 = 当前步骤变动的那条引用 ·
+  gc10：左下角色块是试删除用的灰/黑/白草稿色，"候选" = 计数降过而未死、进了候选缓冲；虚线灰箭头（−1）= 被试删除的边 —— 边还在，只是计数先减了</div>
+<div id="tallies"></div>
+<div class="row">
+  <div class="panel" id="p-locals"><h3>C 局部变量 —— 裸指针，不持有计数</h3><div id="locals"></div></div>
+  <div class="panel" id="p-gc10"><h3>收环的工作区</h3><div id="ccbuf"></div></div>
+  <div class="panel"><h3>C 断言（check）</h3><div id="checks"></div></div>
+</div>
+<div id="narr"></div>
+<pre id="selftest" style="display:none"></pre>
+
+<script id="model">
+// Standalone-extractable: NO DOM references below this line.
+// Semantics authority: gc9_refcount.c (impl gc9) and gc10_cycles.c (impl gc10).
+
+const SCENARIOS = {
+  R1: { name: 'R1 立即死亡', impl: 'gc9',
+    blurb: 'test1：这个文件里没有 gc()。pop 里的 release 把计数降到 0，对象当场释放 —— 没有 collecting loop、没有暂停、没有垃圾等着。' },
+  R2: { name: 'R2 级联释放', impl: 'gc9',
+    blurb: 'test2：弹掉根那一下，release(c) 让计数归零，死亡沿着字段级联下去 —— 整棵树 7 个对象一次放完。' },
+  R3: { name: 'R3 共享引用', impl: 'gc9',
+    blurb: 'test3：计数就是"还有几条引用指向我"。同一个对象压两次栈是 2，放一次剩 1 还活着，最后一次才释放。' },
+  R4: { name: 'R4 自赋值', impl: 'gc9',
+    blurb: 'test4：objectSetTail(p, p->tail) —— 新值就是旧值。retain 必须排在 release 前面，否则旧值（它是新值的唯一引用）先被杀死。用"存入顺序"开关对比。' },
+  R5: { name: 'R5 环泄漏', impl: 'gc9',
+    blurb: 'test5：a↔b 成环后放掉两个根 —— 环里的两条边互相撑着计数，谁也到不了 0：整个闭包（4 个对象）泄漏。纯引用计数的致命缺陷，只能手工断环。' },
+  R6: { name: 'R6 千次覆写', impl: 'gc9',
+    blurb: 'test6：1000 次"压入新值 → 存进 p.tail → 弹出"：新值先被 retain 保护，旧尾被 release 当场释放，live 一直是 3。' },
+  R7: { name: 'R7 perfTest', impl: 'gc9', burst: true,
+    blurb: 'perfTest：1000 轮 × (push 20 / pop 20)。计数的代价摊在每一次写入上：2 万次 push + 2 万次 pop = 4 万次 refcount 操作。' },
+  C1: { name: 'C1 收环：清掉泄漏', impl: 'gc10',
+    blurb: 'test7：R5 泄漏的那座岛，现在交给 collectCycles：候选缓冲 → 试删除（岛内每条边把计数减 1）→ 扫描（试删除后计数仍 > 0 的由 scan-black 恢复）→ 收走白点。' },
+  C2: { name: 'C2 外部引用的岛', impl: 'gc10',
+    blurb: 'test8：同一座岛，但从外面 push 了一条引用。试删除只减子图内部的边，外部引用让计数留 1 —— scan-black 沿边恢复并把"活着"传播出去。关掉它就是 gc10_bo 的误杀现场。' },
+  C3: { name: 'C3 嵌套环与挂件', impl: 'gc10',
+    blurb: 'test9：x↔y 成环，z 是挂在 x 上的挂件并被重新设为根。收集器必须只收环本身（3 个），留下挂件 —— 候选缓冲里的误报（pushPair 留下的 int）也要被正确判活。' },
+  C4: { name: 'C4 perfTest 收环', impl: 'gc10', burst: true,
+    blurb: 'perfTest：先 1000 轮 int churn（与 gc9 完全相同的 4 万次计数操作），再漏 100 座岛（400 个对象），一次 collectCycles 全部收走。' },
+};
+
+const CN = { WHITE: '白', GRAY: '灰', BLACK: '黑' };   /* gc10's scratch colors */
+
+/* Evidence from builds outside the repo: gc9_refcount.c with the store
+   idiom's order broken, run under -fsanitize=address. */
+const ASAN = {
+  relFirst: '把 gc9_refcount.c 的 objectSetHead/Tail 改成 release → retain → 换字段 后重编：Test 4 打印 "Nothing should have died mid-store."（退出码 1）；加 -fsanitize=address 则报 heap-use-after-free（READ，retain）',
+  swapLast: '把 gc9_refcount.c 的 objectSetHead/Tail 改成 retain → release → 换字段 后重编：Test 5 的断言全部通过、退出码 0 —— 但 -fsanitize=address 报 heap-use-after-free（WRITE，objectSetTail）；原版 gc9 在 ASan 下干净退出',
+};
+
+function runScenario(scnId, opts) {
+  opts = opts || {};
+  const snapOn = opts.snap !== false;
+  const scn = SCENARIOS[scnId];
+  const impl = opts.impl || scn.impl;
+  const gc10 = impl === 'gc10';
+  const scanBlackOn = opts.scanBlack !== false;
+  const order = opts.order || 'ok';       /* 'ok' | 'relFirst' | 'swapLast' */
+  const H = { objs: {}, seq: 0, stack: [], liveObjects: 0, countOps: 0,
+              cycleRoots: [], cyclesCollected: 0, cycleFreed: 0 };
+  const frames = [], log = [], checks = [], locals = [], uafAll = [];
+  let phase = 'MUT', crashed = null, quiet = false, work = [], toFree = [], trial = {};
+  let hot = [], hotEdges = [], uafNow = [];
+  const STOP = {};
+  const at = id => H.objs[id];
+  const nm = id => id === null ? 'NULL' : at(id).name;
+  const names = ids => '[' + ids.map(nm).join(', ') + ']';
+  const pad = d => '  '.repeat(d) + (d ? '↳ ' : '');
+
+  function snap(desc, x) {
+    if (!snapOn) return;
+    frames.push(Object.assign({
+      desc: desc, phase: phase, gcLine: null, outcome: null, crash: null,
+      objs: scn.burst ? null : JSON.parse(JSON.stringify(H.objs)),
+      stack: H.stack.slice(), liveObjects: H.liveObjects, countOps: H.countOps,
+      cycleRoots: H.cycleRoots.slice(), cyclesCollected: H.cyclesCollected, cycleFreed: H.cycleFreed,
+      work: work.slice(), toFree: toFree.slice(), trial: Object.keys(trial).sort(),
+      hot: hot.slice(), hotEdges: hotEdges.slice(), uaf: uafNow.slice(),
+      checks: checks.map(c => ({ msg: c.msg, ok: c.ok })), locals: locals.slice(),
+    }, x || {}));
+  }
+  /* One C-level step = one frame. While `quiet` (burst runs) only
+     checkpoint frames flagged `mark` are kept. */
+  function step(desc, x) {
+    if (quiet && !(x && x.mark)) return;
+    hot = (x && x.hot) || [];
+    hotEdges = (x && x.hotEdges) || [];
+    snap(desc, x);
+    hot = []; hotEdges = [];
+    uafAll.push.apply(uafAll, uafNow);
+    uafNow = [];
+  }
+  function check(cond, msg) {
+    checks.push({ msg: msg, ok: !!cond });
+    if (cond) return;
+    crashed = msg;
+    phase = 'CRASH';
+    quiet = false;
+    step('check(' + (cond ? 'true' : 'false') + ', "' + msg + '") 失败：打印消息并 exit(1)', { crash: msg });
+    throw STOP;
+  }
+
+  /* ---- Reference counting (gc9; gc10 adds the candidate buffer) ---- */
+  function newObject(name, kind) {
+    const id = ++H.seq;
+    H.objs[id] = { name: name, kind: kind, value: kind === 'INT' ? 0 : null, head: null, tail: null,
+                   refCount: 0, freed: false, gcColor: 'WHITE', buffered: false };
+    H.liveObjects++;
+    return id;
+  }
+  /* Use-after-free detector: undefined behaviour in C, a hard ASan error. */
+  function touch(o, where) {
+    if (at(o).freed) uafNow.push(where);
+  }
+  function retain(o) {
+    if (o === null) return;
+    H.countOps++;
+    touch(o, 'READ in retain：读已释放对象 ' + nm(o) + ' 的 refCount');
+    at(o).refCount++;
+  }
+  function release(o, by, depth) {
+    if (o === null) return;
+    const ob = at(o), was = ob.refCount, d = depth || 0;
+    H.countOps++;
+    touch(o, 'READ in release：读已释放对象 ' + ob.name + ' 的 refCount');
+    ob.refCount--;
+    if (ob.refCount === 0) {
+      step(pad(d) + 'release(' + ob.name + ')（放掉 ' + by + ' 这条引用）：refCount ' + was + ' → 0 —— 死亡' +
+           (ob.kind === 'PAIR' ? '，级联释放它的 head、tail' : '（int 没有字段）'), { hot: [o], hotEdges: [by] });
+      if (ob.kind === 'PAIR') { release(ob.head, ob.name + '.head', d + 1); release(ob.tail, ob.name + '.tail', d + 1); }
+      if (gc10) unbuffer(o);
+      ob.freed = true;
+      H.liveObjects--;
+      step(pad(d) + 'free(' + ob.name + ')：内存归还，liveObjects → ' + H.liveObjects, { hot: [o] });
+    } else if (gc10 && !ob.buffered) {
+      ob.buffered = true;
+      H.cycleRoots.push(o);
+      step(pad(d) + 'release(' + ob.name + ')（放掉 ' + by + '）：refCount ' + was + ' → ' + ob.refCount +
+           ' —— 没死，但计数降过：入候选缓冲（buffered = 1）', { hot: [o], hotEdges: [by] });
+    } else {
+      step(pad(d) + 'release(' + ob.name + ')（放掉 ' + by + '）：refCount ' + was + ' → ' + ob.refCount +
+           (ob.freed ? '（对象已释放：未定义行为）' : was === 0 ? '（它正在死的级联里，被子女的字段再放一次）' : ' —— 还有引用撑着，活着'),
+           { hot: [o], hotEdges: [by] });
+    }
+  }
+  function push(o, note) {
+    H.stack.push(o);
+    const i = H.stack.length - 1, was = at(o).refCount;
+    retain(o);
+    step('push(' + nm(o) + ')' + (note ? ' —— ' + note : '') + '：栈格[' + i + '] → ' + nm(o) +
+         '，retain：refCount ' + was + ' → ' + at(o).refCount, { hot: [o], hotEdges: ['s' + i] });
+  }
+  function pop() {
+    const i = H.stack.length - 1, o = H.stack.pop();
+    release(o, '栈格[' + i + ']', 0);
+    return o;
+  }
+  function pushInt(name, value) {
+    const o = newObject(name, 'INT');
+    at(o).value = value;
+    push(o, 'pushInt(' + value + ')：newObject —— refCount 0，liveObjects → ' + H.liveObjects);
+  }
+  function pushPair(name) {
+    if (H.stack.length < 2) throw new Error('Stack underflow!');   /* C: check(..., "Stack underflow!") */
+    const tail = H.stack[H.stack.length - 1], head = H.stack[H.stack.length - 2];
+    const t0 = at(tail).refCount, h0 = at(head).refCount;
+    retain(tail); retain(head);
+    step('pushPair(' + name + ') ① retain(tail)、retain(head)：' + nm(tail) + ' ' + t0 + ' → ' + (t0 + 1) + '，' +
+         nm(head) + ' ' + h0 + ' → ' + (h0 + 1) + ' —— 先保护：下面的 pop 会放掉栈格的引用', { hot: [tail, head] });
+    pop();
+    pop();
+    const o = newObject(name, 'PAIR');
+    at(o).head = head; at(o).tail = tail;
+    push(o, 'pushPair ② 新 pair：head = ' + nm(head) + '、tail = ' + nm(tail) + ' —— 引用从栈格转移到了字段，计数净变化为 0');
+    return o;
+  }
+  /* The store idiom, in three orderings (see objectSetHead/Tail in the C). */
+  function objectSet(pair, field, value, note) {
+    const P = at(pair), vn = nm(value);
+    const title = 'objectSet' + (field === 'head' ? 'Head' : 'Tail') + '(' + P.name + ', ' + vn + ')' + (note ? '【' + note + '】' : '') + '：';
+    const oldName = nm(P[field]);          /* read before anything changes */
+    const swapDesc = () => title + (order === 'ok' ? '② ' : '③ ') + 'old = ' + oldName +
+      '；' + P.name + '.' + field + ' = ' + vn + ' —— 先换字段，待会儿的级联读到的才是新状态' +
+      (P.freed ? ' ✗ ' + P.name + ' 已经在上一步的级联里被 free 了：这是在向已释放内存写字段' : '');
+    const doSwap = () => {
+      if (P.freed) uafNow.push('WRITE in objectSet：向已释放对象 ' + P.name + ' 写字段');
+      P[field] = value;
+      step(swapDesc(), { hot: [pair, value], hotEdges: value === null ? [] : [pair + '.' + field] });
+    };
+    if (order === 'relFirst') {
+      release(P[field], P.name + '.' + field + '（旧值）', 0);
+      const c0 = value === null ? 0 : at(value).refCount;
+      retain(value);
+      if (value !== null) step(title + '② retain(new)：' + vn + ' refCount ' + c0 + ' → ' + at(value).refCount +
+        (at(value).freed ? ' ✗ 新值刚刚被 release 杀掉了：这是在读已释放内存' : ''), { hot: [value] });
+      doSwap();
+    } else {
+      const c0 = value === null ? 0 : at(value).refCount;
+      retain(value);
+      if (value !== null) step(title + '① retain(new)：' + vn + ' refCount ' + c0 + ' → ' + at(value).refCount + ' —— 先保护新值', { hot: [value] });
+      if (order === 'swapLast') {
+        if (P[field] === null) step(title + 'release(NULL)：空操作');
+        release(P[field], P.name + '.' + field + '（旧值）', 0);
+        doSwap();
+      } else {
+        const old = P[field];
+        doSwap();
+        if (old === null) step(title + '③ release(old = NULL)：空操作');
+        else release(old, P.name + '.' + field + '（old）', 0);
+      }
+    }
+  }
+
+  /* ---- gc10: the cycle collector ---- */
+  function unbuffer(o) {
+    const i = H.cycleRoots.indexOf(o);
+    if (i >= 0) { H.cycleRoots[i] = H.cycleRoots[H.cycleRoots.length - 1]; H.cycleRoots.pop(); }
+    at(o).buffered = false;
+  }
+  function scanBlack(root, brief) {
+    const saved = work, w = [];
+    work = w;                     /* C: scanBlack has its own local worklist */
+    w.push(root);
+    while (w.length > 0) {
+      const x = w.pop(), X = at(x);
+      if (X.gcColor === 'BLACK') {
+        if (!brief) step('  scanBlack：workPop → ' + X.name + '：已是黑 → 跳过', { hot: [x] });
+        continue;
+      }
+      X.gcColor = 'BLACK';
+      const hot2 = [x], edges = [];
+      let msg = '  scanBlack：workPop → ' + X.name + '：不是黑 → 染黑（判定为活）';
+      if (X.kind === 'PAIR') {
+        const parts = [];
+        for (const f of ['head', 'tail']) {
+          const c = X[f];
+          if (c === null) continue;
+          const was = at(c).refCount;
+          at(c).refCount++;
+          delete trial[x + '.' + f];
+          w.push(c); hot2.push(c); edges.push(x + '.' + f);
+          parts.push(f + ' ' + nm(c) + '.refCount ' + was + ' → ' + at(c).refCount + '（恢复）');
+        }
+        msg += '；children：' + parts.join('，') + ' → 入 worklist';
+      } else msg += '；int 没有 children';
+      if (!brief) step(msg, { hot: hot2, hotEdges: edges });
+    }
+    work = saved;
+  }
+  function collectCycles(brief) {
+    const n = H.cycleRoots.length;
+    if (n === 0) {
+      phase = 'CC1';
+      step('collectCycles：候选缓冲是空的（n == 0）—— 直接返回，不打印');
+      return;
+    }
+    const candidates = H.cycleRoots.slice();
+    candidates.forEach(o => { at(o).buffered = false; });
+    H.cycleRoots = [];
+    work = []; toFree = []; trial = {};
+    phase = 'CC1';
+    step('collectCycles ⓪ 取走候选缓冲：' + names(candidates) + '（buffered 标志清零；之后计数再降会重新入缓冲）', { hot: candidates });
+
+    /* Phase 1 — trial deletion */
+    candidates.forEach(o => work.push(o));
+    step('① 试删除（mark-gray）：候选全部压入 worklist —— 从它们出发走 children，每条边把目标的计数减 1；灰标记保证每个对象只处理一次');
+    while (work.length > 0) {
+      const x = work.pop(), X = at(x);
+      if (X.gcColor === 'GRAY') {
+        if (!brief) step('workPop → ' + X.name + '：已经是灰 → 跳过（它的 children 已经减过一次）', { hot: [x] });
+        continue;
+      }
+      X.gcColor = 'GRAY';
+      const hot2 = [x], edges = [];
+      let msg = 'workPop → ' + X.name + '：不是灰 → 染灰';
+      if (X.kind === 'PAIR') {
+        const parts = [];
+        for (const f of ['head', 'tail']) {
+          const c = X[f];
+          if (c === null) continue;
+          const was = at(c).refCount;
+          at(c).refCount--;
+          trial[x + '.' + f] = 1;
+          work.push(c); hot2.push(c); edges.push(x + '.' + f);
+          parts.push(f + ' ' + nm(c) + '.refCount ' + was + ' → ' + at(c).refCount);
+        }
+        msg += '；children：' + parts.join('，') + '（边还在，只是计数先减 1）→ 入 worklist';
+      } else msg += '；int 没有 children';
+      if (!brief) step(msg, { hot: hot2, hotEdges: edges });
+    }
+    step('① 试删除完成：' + names(candidates) + ' 能走到的子图全灰；子图内每条边都减过 1 —— 只被岛内引用撑着的对象计数归零，有外部引用的仍 > 0' +
+         '：' + Object.keys(H.objs).filter(k => at(k).gcColor === 'GRAY' && !at(k).freed).map(k => nm(k) + '=' + at(k).refCount).join('，'),
+         { hot: Object.keys(H.objs).filter(k => at(k).gcColor === 'GRAY') });
+
+    /* Phase 2 — scan */
+    phase = 'CC2';
+    candidates.forEach(o => work.push(o));
+    step('② 扫描（scan）：候选重新压入 worklist —— 灰对象看试删除后的计数：> 0 说明有外部引用 → scanBlack 恢复它；否则染白，children 压进去继续判定' +
+         (scanBlackOn ? '' : '【NO_SCAN_BLACK："refCount > 0" 被编译成永假 —— 没有拯救这一步】'));
+    while (work.length > 0) {
+      const x = work.pop(), X = at(x);
+      if (X.gcColor !== 'GRAY') {
+        if (!brief) step('workPop → ' + X.name + '：' + CN[X.gcColor] + ' —— 已有结论，跳过', { hot: [x] });
+        continue;
+      }
+      if (scanBlackOn && X.refCount > 0) {
+        if (!brief) step('workPop → ' + X.name + '：灰，refCount ' + X.refCount + ' > 0 —— 有来自子图外面的引用撑着它 → scanBlack(' + X.name + ')', { hot: [x] });
+        scanBlack(x, brief);
+      } else {
+        X.gcColor = 'WHITE';
+        const hot2 = [x], edges = [];
+        if (X.kind === 'PAIR') for (const f of ['head', 'tail']) {
+          if (X[f] === null) continue;
+          work.push(X[f]); hot2.push(X[f]); edges.push(x + '.' + f);
+        }
+        if (!brief) step('workPop → ' + X.name + '：灰，refCount ' + X.refCount + (scanBlackOn ? '' : '（NO_SCAN_BLACK 根本不看）') +
+          ' → 染白（候选死者）' + (X.kind === 'PAIR' ? '；children 压入 worklist —— 白沿边传播' : ''), { hot: hot2, hotEdges: edges });
+      }
+    }
+
+    /* Phase 3 — collect white */
+    phase = 'CC3';
+    work = []; toFree = [];
+    candidates.forEach(o => work.push(o));
+    step('③ 收集白点：候选再压一遍 —— 白 = 自给自足的岛：染黑（防环内重访）、children 压入、自己进 toFree（延迟释放：遍历中不 free，免得后面的对象读已释放兄弟的字段）');
+    while (work.length > 0) {
+      const x = work.pop(), X = at(x);
+      if (X.gcColor !== 'WHITE') {
+        if (!brief) step('workPop → ' + X.name + '：' + CN[X.gcColor] + ' —— 不是白，跳过', { hot: [x] });
+        continue;
+      }
+      X.gcColor = 'BLACK';
+      const hot2 = [x], edges = [];
+      if (X.kind === 'PAIR') for (const f of ['head', 'tail']) {
+        if (X[f] === null) continue;
+        work.push(X[f]); hot2.push(X[f]); edges.push(x + '.' + f);
+      }
+      toFree.push(x);
+      if (!brief) step('workPop → ' + X.name + '：白 → 染黑；' + (X.kind === 'PAIR' ? 'children 压入 worklist；' : '') + '加入 toFree', { hot: hot2, hotEdges: edges });
+    }
+    const freed = toFree.length;
+    phase = 'CCFREE';
+    if (!brief) {
+      while (toFree.length > 0) {
+        const x = toFree.pop();
+        at(x).freed = true;
+        H.liveObjects--;
+        H.cycleFreed++;
+        step('排空 toFree：free(' + nm(x) + ') —— 直接 free，不走 release 级联（计数已经没有意义）；liveObjects → ' + H.liveObjects, { hot: [x] });
+      }
+    } else {
+      const list = toFree.slice();
+      while (toFree.length > 0) { const x = toFree.pop(); at(x).freed = true; H.liveObjects--; H.cycleFreed++; }
+      step('排空 toFree：' + freed + ' 个对象直接 free' + (freed > 6 ? '（' + list.slice(-4).map(nm).join('、') + ' …）' : names(list)) +
+           '；liveObjects → ' + H.liveObjects, { mark: true });
+    }
+    if (freed > 0) H.cyclesCollected++;
+    const line = 'Cycle GC: freed ' + freed + ' objects.';
+    log.push(line);
+    step(line + (freed > 0 ? ' —— cyclesCollected = ' + H.cyclesCollected + '，cycleFreed = ' + H.cycleFreed
+                        : ' —— 没有白点：一个都没释放，cyclesCollected 不变'), { gcLine: line });
+  }
+  function freeVM() {
+    while (H.stack.length > 0) pop();
+    if (gc10) collectCycles(false);
+    else if (!quiet) step('freeVM：没有收集器可调 —— 放掉根就是全部收尾（环会在这里漏掉；测试里都已手工断环）');
+  }
+
+  /* ---- Island builders shared by R5 / C1 / C2 ---- */
+  function buildIsland() {
+    pushInt('1', 1); pushInt('2', 2);
+    const a = pushPair('a'); locals.push(['Object* a', a]);
+    pushInt('3', 3); pushInt('4', 4);
+    const b = pushPair('b'); locals.push(['Object* b', b]);
+    objectSet(a, 'tail', b, '成环的第一条边');
+    objectSet(b, 'tail', a, '成环的第二条边：环闭合');
+    return [a, b];
+  }
+
+  /* ---- Scenario scripts (the C tests, op for op) ---- */
+  try {
+    if (scnId === 'R1') {                      /* test1 */
+      pushInt('1', 1);
+      pushInt('2', 2);
+      check(H.liveObjects === 2, 'Two objects should be live.');
+      pop();
+      pop();
+      check(H.liveObjects === 0, 'Both should be freed instantly.');
+      freeVM();
+    } else if (scnId === 'R2') {               /* test2 */
+      pushInt('1', 1); pushInt('2', 2); pushPair('a');
+      pushInt('3', 3); pushInt('4', 4); pushPair('b');
+      pushPair('c');
+      check(H.liveObjects === 7, 'The whole tree should be live.');
+      pop();                                   /* dropping the root releases the entire tree at once */
+      check(H.liveObjects === 0, 'The cascade should free all seven.');
+      freeVM();
+    } else if (scnId === 'R3') {               /* test3 */
+      pushInt('42', 42);
+      const shared = H.stack[H.stack.length - 1];
+      locals.push(['Object* shared', shared]);
+      push(shared, '同一个对象再压一次');
+      pop();                                   /* first drop: 2 -> 1, still alive */
+      check(H.liveObjects === 1, 'One reference should keep it alive.');
+      pop();                                   /* second drop: 1 -> 0, dead */
+      check(H.liveObjects === 0, 'The last reference should free it.');
+      freeVM();
+    } else if (scnId === 'R4') {               /* test4 */
+      pushInt('2', 2); pushInt('3', 3);
+      const p = pushPair('p');
+      locals.push(['Object* p', p]);
+      objectSet(p, 'tail', at(p).tail, '自赋值：新值就是旧值');
+      check(H.liveObjects === 3, 'Nothing should have died mid-store.');
+      check(at(at(p).tail).value === 3, 'Structure should be intact.');
+      freeVM();
+    } else if (scnId === 'R5') {               /* test5 */
+      const ab = buildIsland();
+      pop();
+      pop();
+      check(H.liveObjects === 4, 'Cycles leak their whole closure.');
+      objectSet(ab[0], 'tail', null, 'ARC 程序员的手工修法：断环');
+      check(H.liveObjects === 0, 'Breaking the cycle clears the leak.');
+      freeVM();
+    } else if (scnId === 'R6') {               /* test6 */
+      pushInt('2', 2); pushInt('3', 3);
+      const p = pushPair('p');
+      locals.push(['Object* p', p]);
+      for (let i = 0; i < 1000; i++) {
+        if (i === 2) quiet = true;
+        if (i === 999) {
+          quiet = false;
+          step('……第 2 到 998 轮（×997）是同样的三步，liveObjects 一直是 3 —— 直接跳到最后一轮：', { burstNote: true });
+        }
+        pushInt(String(i), i);                 /* STORE before POP: the safe order */
+        objectSet(p, 'tail', H.stack[H.stack.length - 1], '第 ' + i + ' 轮：先存进字段，再弹出');
+        pop();
+        check(H.liveObjects === 3, 'Overwrites must not leak or over-free.');
+      }
+      check(at(at(p).tail).value === 999, 'The final overwrite should stick.');
+      freeVM();
+    } else if (scnId === 'R7') {               /* perfTest (gc9) */
+      quiet = true;
+      for (let i = 0; i < 1000; i++) {
+        for (let j = 0; j < 20; j++) pushInt(String(i), i);
+        if (i === 0) step('第 0 轮：pushInt ×20 —— 每次 push 是一次 retain：liveObjects 20，countOps 20', { mark: true });
+        for (let k = 0; k < 20; k++) pop();
+        if (i === 0) step('第 0 轮：pop ×20 —— 每次 pop 是一次 release，计数归零当场释放：liveObjects 0，countOps 40', { mark: true });
+        if (i === 999) step('……1000 轮（×1000）结束：countOps 40000', { mark: true });
+      }
+      const line = H.liveObjects + ' objects live, ' + H.countOps + ' refcount ops.';
+      log.push(line);
+      step(line + ' —— perfTest 打印的统计', { gcLine: line });
+      check(H.liveObjects === 0, 'Churn should leave nothing live.');
+      freeVM();
+    } else if (scnId === 'C1') {               /* test7 */
+      buildIsland();
+      pop();
+      pop();
+      check(H.liveObjects === 4, 'The leak should still be there first.');
+      collectCycles(false);
+      check(H.liveObjects === 0, 'The island should be collected.');
+      check(H.cyclesCollected === 1, 'One collection counted.');
+      check(H.cycleFreed === 4, 'All four island objects freed.');
+      freeVM();
+    } else if (scnId === 'C2') {               /* test8 */
+      const ab = buildIsland();
+      pop();
+      pop();
+      push(ab[0], '一条外部引用伸进岛里');
+      collectCycles(false);
+      check(H.liveObjects === 4, 'Should have preserved the island.');
+      check(H.cycleFreed === 0, 'Nothing should have been freed.');
+      pop();
+      collectCycles(false);
+      check(H.liveObjects === 0, 'The island should now be collected.');
+      check(H.cycleFreed === 4, "Scan-black's restoration was exact.");
+      check(H.cyclesCollected === 1, 'Only the second run collected.');
+      freeVM();
+    } else if (scnId === 'C3') {               /* test9 */
+      pushInt('11', 11); pushInt('12', 12);
+      const x = pushPair('x'); locals.push(['Object* x', x]);
+      pushInt('21', 21); pushInt('22', 22);
+      const y = pushPair('y'); locals.push(['Object* y', y]);
+      pushInt('3', 3); pushInt('4', 4);
+      const z = pushPair('z'); locals.push(['Object* z', z]);
+      objectSet(x, 'head', y, 'x = (y, z)：换掉 head');
+      objectSet(x, 'tail', z, '换掉 tail：z 成了挂件');
+      objectSet(y, 'tail', x, 'x ↔ y 成环：换掉 y 的 tail');
+      const zRef = pop();
+      locals.push(['Object* zRef', zRef]);
+      pop();                                   /* drop y */
+      pop();                                   /* drop x */
+      push(zRef, '把 z 重新设为根');
+      collectCycles(false);
+      check(H.liveObjects === 3, 'The pendant should survive alone.');
+      check(H.cycleFreed === 3, 'Only the cycle proper should be freed.');
+      pop();
+      check(H.liveObjects === 0, 'The survivor should die normally.');
+      freeVM();
+    } else if (scnId === 'C4') {               /* perfTest (gc10) */
+      quiet = true;
+      for (let i = 0; i < 1000; i++) {
+        for (let j = 0; j < 20; j++) pushInt(String(i), i);
+        if (i === 0) step('第 0 轮：pushInt ×20 —— 每次 push 是一次 retain：liveObjects 20，countOps 20', { mark: true });
+        for (let k = 0; k < 20; k++) pop();
+        if (i === 0) step('第 0 轮：pop ×20 —— 计数归零当场释放：liveObjects 0，countOps 40', { mark: true });
+        if (i === 999) step('……1000 轮（×1000）结束：countOps 40000 —— 与 gc9 逐次相同', { mark: true });
+      }
+      const line = H.liveObjects + ' objects live, ' + H.countOps + ' refcount ops.';
+      log.push(line);
+      step(line + ' —— perfTest 打印的统计', { gcLine: line });
+      check(H.liveObjects === 0, 'Churn should leave nothing live.');
+      for (let i = 0; i < 100; i++) {
+        quiet = i > 0 && i < 99;
+        pushInt('1', 1); pushInt('2', 2);
+        pushPair('a');
+        pushInt('3', 3); pushInt('4', 4);
+        pushPair('b');
+        const a = H.stack[H.stack.length - 2], b = H.stack[H.stack.length - 1];
+        objectSet(a, 'tail', b);
+        objectSet(b, 'tail', a);
+        pop();
+        pop();
+        if (i === 0) step('第 1 座岛漏下了（4 个对象）。候选缓冲里现有 ' + H.cycleRoots.length + ' 个候选 —— 接着再漏 98 座……', { mark: true });
+        if (i === 99) step('……100 座岛（×100）全部漏下：liveObjects ' + H.liveObjects + '，候选缓冲 ' + H.cycleRoots.length + ' 个', { mark: true });
+      }
+      check(H.liveObjects === 400, 'A hundred islands should be leaked.');
+      quiet = false;
+      collectCycles(true);
+      check(H.cycleFreed === 400, 'One pass should clear them all.');
+      check(H.liveObjects === 0, 'Churn should leave nothing live.');
+      freeVM();
+    }
+  } catch (e) {
+    if (e !== STOP) throw e;
+  }
+
+  /* ---- Outcome ---- */
+  const src = gc10 ? 'gc10_cycles' : 'gc9_refcount';
+  const OK = {
+    R1: ['没有 gc()：pop 里的 release 把计数降到 0，对象当场释放 —— liveObjects 2 → 0，没有任何收集器参与',
+         src + ' 的 Test 1："Two objects should be live." / "Both should be freed instantly."'],
+    R2: ['弹掉根那一下：release(c) → 0，死亡沿字段级联下去，7 个对象一次放完 —— 没有暂停，也没有"扫描堆"这回事',
+         src + ' 的 Test 2："The whole tree should be live." / "The cascade should free all seven."'],
+    R3: ['计数就是"还有几条引用指向我"：2 → 1 → 0，最后一个引用放掉时才释放',
+         src + ' 的 Test 3："One reference should keep it alive." / "The last reference should free it."'],
+    R4: ['retain 排在最前：新值（哪怕就是旧值自己）先加 1，release 旧值时它还活着 —— 3 个对象一个没少',
+         src + ' 的 Test 4："Nothing should have died mid-store." / "Structure should be intact."'],
+    R5: ['环里的两条边互相撑着计数，没有根引用也死不了 —— 纯引用计数对这种泄漏无能为力，只能手工断环（gc10 会自动收）',
+         src + ' 的 Test 5："Cycles leak their whole closure." / "Breaking the cycle clears the leak."'],
+    R6: ['每轮覆写：新值先 retain（2）、旧尾被 release 当场释放、栈格放掉（1）—— liveObjects 一直是 3，没有回收站',
+         src + ' 的 Test 6："Overwrites must not leak or over-free." / "The final overwrite should stick."'],
+    R7: ['2 万次 push + 2 万次 pop = 4 万次 refcount 操作，代价全摊在写入路径上；追踪式的 mutator 每次存引用零开销，代价在收集器那边',
+         src + ' 的 perfTest："0 objects live, 40000 refcount ops."'],
+    C1: ['候选缓冲 → 试删除把岛内计数清零 → 扫描时全是 0（没有外部引用）→ 全部染白 → 一次放掉 4 个。gc9 里要手工断的环，这里自动收走',
+         'gc10_cycles 的 Test 7："Cycle GC: freed 4 objects."（"The island should be collected." / "All four island objects freed."）'],
+    C2: ['第一次：push(a) 的外部引用让 a 的试删除计数留 1 → scanBlack 沿边 +1 恢复并把"活"传播到全岛 → 释放 0 个、计数复原；第二次撤掉外部引用 → 4 个全收，cyclesCollected 只记一次',
+         'gc10_cycles 的 Test 8："Cycle GC: freed 0 objects." → "Cycle GC: freed 4 objects."（"Should have preserved the island." / "Scan-black\'s restoration was exact."）'],
+    C3: ['试删除后 z 的计数是 1（栈格的引用没被减）→ scanBlack 救下 z 和它的两个孩子；x、y 和 y 的 head 染白被收（3 个）；候选缓冲里的误报（pushPair 留下的 int）也被正确判活',
+         'gc10_cycles 的 Test 9："Cycle GC: freed 3 objects."（"The pendant should survive alone." / "Only the cycle proper should be freed."）'],
+    C4: ['100 座岛、400 个对象一次收完；前面的 4 万次计数操作与 gc9 完全相同 —— 收环是加在计数之上的附加通道',
+         'gc10_cycles 的 perfTest："0 objects live, 40000 refcount ops." → "Cycle GC: freed 400 objects."'],
+  };
+  let outcome;
+  if (crashed) {
+    if (order === 'relFirst' && scnId === 'R4') {
+      outcome = { kind: 'CRASH',
+        text: 'release 排在了 retain 前面：旧值就是新值（p->tail 是它唯一的引用），先被 release 杀死，retain 读的是已释放内存；liveObjects 2 ≠ 3',
+        evidence: ASAN.relFirst };
+    } else if (gc10 && !scanBlackOn && scnId === 'C2') {
+      outcome = { kind: 'CRASH',
+        text: '没有 scan-black：试删除把岛内计数清零，push(a) 留下的那个 1 没人认领 —— a 被当成白色候选死者，带着外部引用被释放（误杀）',
+        evidence: 'gc10_bo（-DNO_SCAN_BLACK）的 Test 8："Cycle GC: freed 4 objects." → "Should have preserved the island."，退出码 1' };
+    } else if (gc10 && !scanBlackOn && scnId === 'C3') {
+      outcome = { kind: 'CRASH',
+        text: '没有 scan-black：挂着根引用的 z 也被染白释放 —— 环连同挂件一起误杀，释放 6 个而不是 3 个',
+        evidence: 'gc10_cycles.c 的 Test 9 单独以 -DNO_SCAN_BLACK 编译（仓库的 gc10_bo 在 Test 8 就退出了）："Cycle GC: freed 6 objects." → "The pendant should survive alone."，退出码 1' };
+    } else {
+      outcome = { kind: 'CRASH', text: '"' + crashed + '"', evidence: '模型推演' };
+    }
+  } else if (uafAll.length) {
+    outcome = { kind: 'WARN',
+      text: '断言全部通过、退出码 0 —— 但有未定义行为：' + uafAll[uafAll.length - 1] + '。顺序错误不一定当场炸， sanitizer 才看得见',
+      evidence: ASAN[order] || '' };
+  } else {
+    outcome = { kind: 'OK', text: OK[scnId][0], evidence: OK[scnId][1] };
+    if (scnId === 'C1' && !scanBlackOn)
+      outcome.text += '（没有外部引用的岛：NO_SCAN_BLACK 也得到同样结果）';
+  }
+  if (snapOn && frames.length) {
+    if (crashed) frames[frames.length - 1].outcome = outcome;
+    else {
+      phase = 'END';
+      hot = []; hotEdges = []; uafNow = [];
+      const last = log.length ? log[log.length - 1] : 'liveObjects = ' + H.liveObjects;
+      snap(SCENARIOS[scnId].name + ' 结局 —— ' + last, { outcome: outcome });
+    }
+  }
+  return { frames: frames, log: log, crash: crashed, outcome: outcome, checks: checks,
+           liveObjects: H.liveObjects, countOps: H.countOps, objs: H.objs,
+           cyclesCollected: H.cyclesCollected, cycleFreed: H.cycleFreed };
+}
+
+function runSelfTest(out) {
+  let pass = 0, fail = 0;
+  const lines = [];
+  const t = (cond, msg) => { cond ? pass++ : fail++;
+    lines.push((cond ? 'PASS' : 'FAIL') + ' ' + msg); };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const last = r => r.frames[r.frames.length - 1];
+
+  // The check messages and printed lines are transcribed from the gc9_refcount
+  // and gc10_cycles binaries.
+  const CHECKS = {
+    R1: ['Two objects should be live.', 'Both should be freed instantly.'],
+    R2: ['The whole tree should be live.', 'The cascade should free all seven.'],
+    R3: ['One reference should keep it alive.', 'The last reference should free it.'],
+    R4: ['Nothing should have died mid-store.', 'Structure should be intact.'],
+    R5: ['Cycles leak their whole closure.', 'Breaking the cycle clears the leak.'],
+    C1: ['The leak should still be there first.', 'The island should be collected.', 'One collection counted.', 'All four island objects freed.'],
+    C2: ['Should have preserved the island.', 'Nothing should have been freed.', 'The island should now be collected.', "Scan-black's restoration was exact.", 'Only the second run collected.'],
+    C3: ['The pendant should survive alone.', 'Only the cycle proper should be freed.', 'The survivor should die normally.'],
+  };
+  for (const s of ['R1', 'R2', 'R3', 'R4', 'R5', 'C1', 'C2', 'C3']) {
+    const r = runScenario(s);
+    t(!r.crash && eq(r.checks.map(c => c.msg), CHECKS[s]) && r.checks.every(c => c.ok) && r.liveObjects === 0,
+      s + ' 断言序列 == C 二进制，最终 liveObjects 0');
+  }
+  let r = runScenario('R2');
+  t(r.frames.filter(f => f.desc.indexOf('free(') === 0 || f.desc.indexOf('↳ free(') >= 0).length === 7,
+    'R2 弹掉根之后一次级联里有 7 次 free');
+  r = runScenario('R3');
+  const sh = r.frames.find(f => f.desc.indexOf('push(42) —— 同一个') === 0);
+  t(Object.values(sh.objs)[0].refCount === 2 && r.frames.filter(f => f.desc.indexOf('free(') === 0).length === 1,
+    'R3 共享对象被压了两次栈：refCount 2，只释放一次');
+  r = runScenario('R4');
+  let f = r.frames.find(f => f.desc.indexOf('② old') >= 0);
+  t(f && Object.values(f.objs).map(o => o.refCount).sort().join() === '1,1,2',
+    'R4 三步法：自赋值后计数是 p=1、2=1、3=2（release 旧值之后回到 1）');
+  r = runScenario('R4', { order: 'relFirst' });
+  t(r.crash === 'Nothing should have died mid-store.' && last(r).uaf.length === 0 && r.frames.some(fr => fr.uaf.join().indexOf('READ in retain') >= 0),
+    'R4/先 release：== 临时构建 "Nothing should have died mid-store."，且模型标出 retain 读已释放内存（ASan READ）');
+  r = runScenario('R4', { order: 'swapLast' });
+  t(!r.crash && !r.frames.some(fr => fr.uaf.length), 'R4/最后才换字段：这一步恰好无害（与临时构建一致：退出码 0）');
+  r = runScenario('R5');
+  f = r.frames.filter(f => f.checks.length === 0).slice(-1)[0];
+  const leak = Object.values(f.objs).filter(o => !o.freed);
+  t(f.liveObjects === 4 && leak.length === 4 && leak.filter(o => o.kind === 'PAIR').every(o => o.refCount === 1),
+    'R5 泄漏现场：4 个对象活着，a、b 的计数各为 1 —— 全由环内那条边撑着');
+  for (const o of ['relFirst', 'swapLast']) {
+    r = runScenario('R5', { order: o });
+    t(!r.crash && r.frames.some(fr => fr.uaf.join().indexOf('WRITE in objectSet') >= 0),
+      'R5/' + o + '：断言全过，但模型标出向已释放对象写字段（ASan WRITE）');
+  }
+  r = runScenario('R6');
+  const quiescent = run => {           /* the frame each check ran on */
+    const q = [];
+    let pc = 0;
+    run.frames.forEach((fr, i) => { if (fr.checks.length > pc) { q.push(run.frames[i - 1]); pc = fr.checks.length; } });
+    return q;
+  };
+  const q6 = quiescent(r);
+  t(!r.crash && q6.every(fr => fr.liveObjects === 3) && q6[0].countOps === 11 &&
+    q6[1].countOps - q6[0].countOps === 4 && q6[q6.length - 1].countOps === 7 + 1000 * 4,
+    'R6 每轮 check 时 liveObjects 都是 3；每轮恰好 4 次计数操作（push 的 retain、retain(new)、release(old)、pop 的 release）');
+  r = runScenario('R7', { snap: false });
+  t(eq(r.log, ['0 objects live, 40000 refcount ops.']) && r.countOps === 40000, 'R7 == gc9 perfTest');
+
+  r = runScenario('C1');
+  t(eq(r.log, ['Cycle GC: freed 4 objects.']) && r.cyclesCollected === 1 && r.cycleFreed === 4, 'C1 == gc10 Test 7 输出');
+  f = r.frames.find(f => f.desc.indexOf('① 试删除完成') >= 0);
+  t(eq(Object.values(f.objs).filter(o => !o.freed).map(o => o.refCount).sort(), [0, 0, 0, 0]),
+    'C1 试删除后岛上 4 个计数全是 0（没有外部引用）');
+  r = runScenario('C2');
+  t(eq(r.log, ['Cycle GC: freed 0 objects.', 'Cycle GC: freed 4 objects.']), 'C2 == gc10 Test 8 输出');
+  f = r.frames.find(f => f.gcLine === 'Cycle GC: freed 0 objects.');
+  t(eq(Object.values(f.objs).filter(o => !o.freed).map(o => o.refCount).sort(), [1, 1, 1, 2]) && f.cycleFreed === 0,
+    'C2 第一次收集后：scan-black 把计数原样恢复（a = 栈引用 + b.tail = 2），一个没释放');
+  r = runScenario('C2', { scanBlack: false });
+  t(r.crash === 'Should have preserved the island.' && eq(r.log, ['Cycle GC: freed 4 objects.']),
+    'C2/NO_SCAN_BLACK == gc10_bo："Cycle GC: freed 4 objects." → "Should have preserved the island."');
+  r = runScenario('C3');
+  f = r.frames.find(f => f.gcLine === 'Cycle GC: freed 3 objects.');
+  t(eq(r.log, ['Cycle GC: freed 3 objects.']) && f.liveObjects === 3 &&
+    eq(Object.values(f.objs).filter(o => !o.freed).map(o => o.name).sort(), ['3', '4', 'z']) &&
+    eq(Object.values(f.objs).filter(o => o.freed && ['11', '12', '22'].indexOf(o.name) < 0).map(o => o.name).sort(), ['21', 'x', 'y']),
+    'C3 == gc10 Test 9："Cycle GC: freed 3 objects." —— 收走 x、y 和 y 的 head（21）；挂件 z、3、4 存活');
+  r = runScenario('C3', { scanBlack: false });
+  t(r.crash === 'The pendant should survive alone.' && eq(r.log, ['Cycle GC: freed 6 objects.']),
+    'C3/NO_SCAN_BLACK == 临时构建："Cycle GC: freed 6 objects." → "The pendant should survive alone."');
+  r = runScenario('C4', { snap: false });
+  t(eq(r.log, ['0 objects live, 40000 refcount ops.', 'Cycle GC: freed 400 objects.']) && r.cycleFreed === 400, 'C4 == gc10 perfTest');
+  r = runScenario('C1', { scanBlack: false });
+  t(!r.crash && eq(r.log, ['Cycle GC: freed 4 objects.']), 'C1/NO_SCAN_BLACK：没有外部引用时结果相同');
+
+  // The counting invariant, at every frame of every detailed run.
+  //   safety:    a live object's count never drops below the references that
+  //              actually point at it; an object at 0 may only be pointed at
+  //              by other objects at 0 (a dying cascade, a dead island);
+  //   precision: whenever a C check passes (no in-flight local reference),
+  //              count == references exactly — nothing over- or under-counts.
+  let checked = 0, bad = [];
+  const incRefs = fr => {
+    const inc = {};
+    fr.stack.forEach(id => { inc[id] = (inc[id] || 0) + 1; });
+    Object.keys(fr.objs).forEach(k => {
+      const o = fr.objs[k];
+      if (o.kind !== 'PAIR' || o.freed) return;
+      ['head', 'tail'].forEach(fd => {
+        if (o[fd] !== null && fr.trial.indexOf(k + '.' + fd) < 0) inc[o[fd]] = (inc[o[fd]] || 0) + 1;
+      });
+    });
+    return inc;
+  };
+  const sourcesOf = (fr, tgt) => {
+    const src = [];
+    if (fr.stack.some(id => String(id) === tgt)) src.push(null);          /* the stack is external */
+    Object.keys(fr.objs).forEach(k => {
+      const o = fr.objs[k];
+      if (o.kind !== 'PAIR' || o.freed) return;
+      ['head', 'tail'].forEach(fd => {
+        if (o[fd] !== null && String(o[fd]) === tgt && fr.trial.indexOf(k + '.' + fd) < 0) src.push(o);
+      });
+    });
+    return src;
+  };
+  for (const s of ['R2', 'R3', 'R4', 'R5', 'C1', 'C2', 'C3']) for (const impl of ['gc9', 'gc10']) {
+    if (s.charAt(0) === 'C' && impl === 'gc9') continue;      /* gc9 has no cycle collector */
+    r = runScenario(s, { impl: impl });
+    if (r.crash) { bad.push(s + '/' + impl + ' crashed'); continue; }
+    let prevChecks = 0;
+    r.frames.forEach((fr, fi) => {
+      const inc = incRefs(fr);
+      /* A check runs on the state of the PREVIOUS frame. */
+      const exactIdx = fr.checks.length > prevChecks ? fi - 1 : -1;
+      prevChecks = fr.checks.length;
+      Object.keys(fr.objs).forEach(k => {
+        const o = fr.objs[k];
+        if (o.freed) return;
+        checked++;
+        const n = inc[k] || 0;
+        if (o.refCount > 0 ? o.refCount < n : !sourcesOf(fr, k).every(x => x && x.refCount === 0))
+          bad.push(s + '/' + impl + ' 安全性 @' + fi + ' ' + o.name + '=' + o.refCount + ' 引用 ' + n);
+      });
+      if (exactIdx >= 0) {
+        const q = r.frames[exactIdx], incq = incRefs(q);
+        Object.keys(q.objs).forEach(k => {
+          const o = q.objs[k];
+          if (!o.freed && o.refCount !== (incq[k] || 0))
+            bad.push(s + '/' + impl + ' 精确性 @' + exactIdx + ' ' + o.name + '=' + o.refCount + ' 引用 ' + (incq[k] || 0));
+        });
+      }
+    });
+  }
+  t(bad.length === 0, '计数不变式：' + checked + ' 个（对象, 帧）配对 —— 活对象的计数不低于指向它的引用数，断言通过处恰好相等' +
+    (bad.length ? '；违反：' + bad.slice(0, 5).join('；') : ''));
+  r = runScenario('R5', { impl: 'gc10' });
+  t(!r.crash && r.log.length === 0, 'gc10 实现下跑 test5：手工断环后候选缓冲清空，freeVM 的 collectCycles 不打印');
+
+  lines.push('== ' + pass + ' passed, ' + fail + ' failed ==');
+  if (out) out(lines.join('\n'));
+  return { pass: pass, fail: fail, lines: lines };
+}
+</script>
+
+<script>
+// ---- UI (all DOM references live below this line) ----
+const PHASE = { MUT: 'mutator', CC1: '收环 ① 试删除', CC2: '收环 ② 扫描', CC3: '收环 ③ 收白点',
+                CCFREE: '收环 ④ 释放', CRASH: 'exit(1)', END: '结局' };
+let cur = { scn: 'R2', impl: 'gc9', order: 'ok', scanBlack: true, run: null, idx: 0, timer: null };
+
+function rebuild() {
+  if (cur.impl === 'gc9' && cur.scn.charAt(0) === 'C') cur.scn = 'R5';
+  cur.run = runScenario(cur.scn, { impl: cur.impl, order: cur.order, scanBlack: cur.scanBlack });
+  cur.idx = Math.min(cur.idx, cur.run.frames.length - 1);
+  document.getElementById('blurb').textContent = SCENARIOS[cur.scn].blurb +
+    (cur.order === 'ok' ? '' : ' 【存入顺序被改坏：留意哪一步碰到了已释放对象】') +
+    (cur.scanBlack || cur.impl === 'gc9' ? '' : ' 【NO_SCAN_BLACK：scan-black 的拯救被编译掉了】');
+  document.querySelectorAll('.conly').forEach(e => e.style.display = cur.impl === 'gc10' ? '' : 'none');
+  document.getElementById('p-gc10').style.display = cur.impl === 'gc10' ? '' : 'none';
+  render();
+}
+function render() {
+  const f = cur.run.frames[cur.idx];
+  if (f.objs) { drawGraph(f); document.getElementById('graph').style.display = ''; document.getElementById('bars').style.display = 'none'; }
+  else { drawBars(f); document.getElementById('graph').style.display = 'none'; document.getElementById('bars').style.display = 'block'; }
+  drawTallies(f);
+  drawSide(f);
+  const n = document.getElementById('narr');
+  n.textContent = (cur.idx + 1) + '/' + cur.run.frames.length + '  ' + f.desc;
+  n.className = f.uaf && f.uaf.length ? 'uaf' : '';
+  const b = document.getElementById('banner');
+  if (f.outcome) {
+    b.style.display = 'block';
+    b.className = f.outcome.kind === 'OK' ? 'ok' : f.outcome.kind.toLowerCase();
+    b.textContent = (f.outcome.kind === 'OK' ? '\u2714 ' : f.outcome.kind === 'CRASH' ? '\u2718 ' : '\u26a0 ') +
+      f.outcome.text + ' \u2014\u2014 C 证据：' + f.outcome.evidence;
+  } else b.style.display = 'none';
+  syncButtons();
+}
+function drawBars(f) {
+  const max = f.liveObjects > 20 ? 400 : 20;
+  const row = (label, v, m, unit) => '<div class="brow"><label>' + label + '</label><div class="bar"><i style="width:' +
+    (100 * v / m).toFixed(1) + '%"></i></div><b>' + v + ' ' + unit + '</b></div>';
+  document.getElementById('bars').innerHTML =
+    row('liveObjects（malloc 出来还没 free 的）', f.liveObjects, max, '个') +
+    row('countOps（retain + release 次数）', f.countOps, 40000, '次') +
+    (cur.impl === 'gc10' ? row('候选缓冲（cycleRoots）', f.cycleRoots.length, 200, '个') : '');
+}
+function drawTallies(f) {
+  const stat = (k, v) => '<div class="stat"><small>' + k + '</small><b>' + v + '</b></div>';
+  document.getElementById('tallies').innerHTML =
+    stat('liveObjects', f.liveObjects) + stat('countOps', f.countOps) +
+    (cur.impl === 'gc10' ? stat('cyclesCollected', f.cyclesCollected) + stat('cycleFreed', f.cycleFreed) +
+      stat('候选缓冲', f.cycleRoots.length) : '');
+}
+function chips(ids, cls, f) {
+  return ids.length ? ids.map(id => '<span class="chip ' + (cls || '') + (f.hot.indexOf(id) >= 0 ? ' hot' : '') +
+    (f.objs && at(f, id).freed ? ' dead' : '') + '">' + (f.objs ? at(f, id).name : id) + '</span>').join('') : '<span class="empty">（空）</span>';
+}
+const at = (f, a) => f.objs[a];
+function drawSide(f) {
+  document.getElementById('locals').innerHTML = f.locals.length
+    ? f.locals.map(l => '<span class="chip' + (f.objs && at(f, l[1]).freed ? ' dead' : '') + '">' + l[0] + ' → ' +
+        (f.objs ? at(f, l[1]).name : '?') + (f.objs && at(f, l[1]).freed ? '（悬垂）' : '') + '</span>').join('')
+    : '<span class="empty">（无）</span>';
+  const cc = [];
+  if (cur.impl === 'gc10' && !f.objs) {
+    /* burst scenarios carry no object table: counts only */
+    cc.push('<b>候选缓冲</b> ' + f.cycleRoots.length + ' 个 · <b>worklist</b> ' + f.work.length + ' 个 · <b>toFree</b> ' +
+      f.toFree.length + ' 个 · <b>试删除的边</b> ' + f.trial.length + ' 条');
+  } else if (cur.impl === 'gc10') {
+    cc.push('<div><b>候选缓冲</b>（计数降过而没死）：' + chips(f.cycleRoots, 'cand', f) + '</div>');
+    cc.push('<div><b>worklist</b>（栈：右端是顶）：' + (!f.objs ? '<span class="empty">' + f.work.length + ' 个</span>' : f.work.length ? f.work.slice().reverse().map((id, i) =>
+      '<span class="chip' + (i === 0 ? ' top' : '') + (f.hot.indexOf(id) >= 0 ? ' hot' : '') + ' ' +
+      (at(f, id).gcColor === 'GRAY' ? ' gray' : at(f, id).gcColor === 'BLACK' ? ' black' : '') + '">' +
+      at(f, id).name + '</span>').join('') : '<span class="empty">（空）</span>') + '</div>');
+    cc.push('<div><b>toFree</b>（延迟释放）：' + chips(f.toFree, 'dead', f) + '</div>');
+    cc.push('<div><b>试删除的边</b>（计数已减，边还在）：' + (f.trial.length ? f.trial.map(k => {
+      const p = k.split('.');
+      return '<span class="chip">' + at(f, p[0]).name + '.' + p[1] + '</span>'; }).join('') : '<span class="empty">（无）</span>') + '</div>');
+  }
+  document.getElementById('ccbuf').innerHTML = cc.join('');
+  const seen = {};
+  const ck = [];
+  f.checks.forEach(c => {
+    const key = c.msg + c.ok;
+    if (seen[key] && ck[ck.length - 1] && ck[ck.length - 1].msg === c.msg) { ck[ck.length - 1].n++; return; }
+    seen[key] = true;
+    ck.push({ msg: c.msg, ok: c.ok, n: 1 });
+  });
+  document.getElementById('checks').innerHTML = ck.length
+    ? ck.map(c => '<div class="' + (c.ok ? 'ok-line' : 'bad-line') + '">' + (c.ok ? '\u2714' : '\u2718') + ' "' + c.msg + '"' +
+        (c.n > 1 ? ' ×' + c.n : '') + '</div>').join('')
+    : '<span class="empty">（还没有断言）</span>';
+}
+
+/* ---- The object graph: nodes in allocation order, edges = references ---- */
+function drawGraph(f) {
+  const ids = Object.keys(f.objs);
+  const n = ids.length;
+  const W = 960, SY = 30, SH = 28, NY = 116, NH = 80;
+  const colW = W / Math.max(n, 1), NW = Math.min(124, colW - 8);
+  const idx = {};
+  ids.forEach((id, i) => { idx[id] = i; });
+  const cx = i => colW * i + colW / 2;
+  const defs = '<defs>' +
+    ['#888', '#e68a00', '#c0392b', '#aaa'].map((c, i) =>
+      '<marker id="arr' + i + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="' + c + '"/></marker>').join('') +
+    '</defs>';
+  let edges = '';
+  /* stack cells -> objects */
+  const sx = i => 80 + i * 58 + 23;
+  f.stack.forEach((id, i) => {
+    const hotE = f.hotEdges.indexOf('s' + i) >= 0;
+    edges += '<path d="M' + sx(i) + ',' + (SY + SH) + ' C' + sx(i) + ',' + (SY + SH + 50) + ' ' + cx(idx[id]) + ',' + (NY - 50) + ' ' +
+      cx(idx[id]) + ',' + NY + '" fill="none" stroke="' + (hotE ? '#e68a00' : '#888') + '" stroke-width="' + (hotE ? 2.5 : 1.3) +
+      '" marker-end="url(#arr' + (hotE ? 1 : 0) + ')"/>';
+  });
+  /* pair fields -> objects */
+  ids.forEach(id => {
+    const o = f.objs[id];
+    if (o.kind !== 'PAIR' || o.freed) return;
+    ['head', 'tail'].forEach((fd, fi) => {
+      const tgt = o[fd];
+      if (tgt === null) return;
+      const key = id + '.' + fd;
+      const dangling = f.objs[tgt].freed, del = f.trial.indexOf(key) >= 0, hotE = f.hotEdges.indexOf(key) >= 0;
+      const s = idx[id], tg = idx[tgt];
+      const x1 = cx(s) + (fi ? 18 : -18), x2 = cx(tg) + (fi ? -18 : 18);
+      const d = 48 + Math.min(Math.abs(s - tg), 4) * 16 + (fi ? 0 : 12);
+      const y0 = NY + NH;
+      const color = dangling ? '#c0392b' : del ? '#aaa' : hotE ? '#e68a00' : '#888';
+      edges += '<path d="M' + x1 + ',' + y0 + ' C' + x1 + ',' + (y0 + d) + ' ' + x2 + ',' + (y0 + d) + ' ' + x2 + ',' + y0 +
+        '" fill="none" stroke="' + color + '" stroke-width="' + (hotE ? 2.5 : 1.3) + '"' + (del || dangling ? ' stroke-dasharray="5 4"' : '') +
+        ' marker-end="url(#arr' + (dangling ? 2 : del ? 3 : hotE ? 1 : 0) + ')"/>';
+      if (del || dangling) edges += '<text x="' + ((x1 + x2) / 2) + '" y="' + (y0 + d + 2) + '" font-size="10" text-anchor="middle" fill="' +
+        color + '" font-weight="600">' + (dangling ? '悬垂' : '\u22121') + '</text>';
+    });
+  });
+  const H3 = NY + NH + 48 + Math.min(Math.max(n - 1, 0), 4) * 16 + 30;
+  let nodes = '<text x="12" y="' + (SY + 18) + '" font-size="12" fill="#555">VM 栈</text>';
+  f.stack.forEach((id, i) => {
+    nodes += '<rect x="' + (sx(i) - 23) + '" y="' + SY + '" width="46" height="' + SH + '" rx="5" fill="#fff" stroke="#555"/>' +
+      '<text x="' + sx(i) + '" y="' + (SY + 18) + '" font-size="12" text-anchor="middle" font-weight="600">' + f.objs[id].name + '</text>' +
+      (i === f.stack.length - 1 ? '<text x="' + (sx(i) + 28) + '" y="' + (SY + 18) + '" font-size="10" fill="#2a6fd6">← 栈顶</text>' : '');
+  });
+  if (!f.stack.length) nodes += '<text x="80" y="' + (SY + 18) + '" font-size="12" fill="#aaa">（空）</text>';
+  ids.forEach((id, i) => {
+    const o = f.objs[id];
+    const x = cx(i) - NW / 2, y = NY;
+    const isHot = f.hot.indexOf(id) >= 0;
+    const col = o.gcColor === 'GRAY' ? '#8a8a8a' : o.gcColor === 'BLACK' ? '#333' : '#fff';
+    nodes += '<rect x="' + x + '" y="' + y + '" width="' + NW + '" height="' + NH + '" rx="7" fill="' + (o.freed ? '#f3f3f3' : '#fff') +
+      '" stroke="' + (isHot ? '#e6b800' : '#555') + '" stroke-width="' + (isHot ? 3 : 1.2) + '"' + (o.freed ? ' stroke-dasharray="4 3"' : '') + '/>';
+    if (cur.impl === 'gc10' && !o.freed) nodes += '<rect x="' + x + '" y="' + y + '" width="6" height="' + NH + '" rx="3" fill="' + col + '" stroke="#999" stroke-width="0.5"/>';
+    nodes += '<text x="' + (x + 11) + '" y="' + (y + 17) + '" font-size="13" font-weight="700">' + o.name + '</text>' +
+      '<text x="' + (x + 11) + '" y="' + (y + 31) + '" font-size="9" fill="#888">' + (o.kind === 'INT' ? 'int' : 'pair') + '</text>';
+    if (o.kind === 'INT') nodes += '<text x="' + (x + 11) + '" y="' + (y + 52) + '" font-size="12">' + o.value + '</text>';
+    else ['head', 'tail'].forEach((fd, k) => {
+      nodes += '<text x="' + (x + 11) + '" y="' + (y + 48 + k * 16) + '" font-size="10" fill="#333">' + fd + ' → ' +
+        (o[fd] === null ? 'NULL' : f.objs[o[fd]].name + (f.objs[o[fd]].freed ? ' ✗' : '') + (f.trial.indexOf(id + '.' + fd) >= 0 ? ' −1' : '')) + '</text>';
+    });
+    if (o.freed) nodes += '<text x="' + cx(i) + '" y="' + (y + NH / 2 + 4) + '" font-size="12" text-anchor="middle" fill="#a1251c" font-weight="600">已释放</text>';
+    else {
+      nodes += '<circle cx="' + (x + NW - 15) + '" cy="' + (y + 15) + '" r="12" fill="' + (o.refCount === 0 ? '#c0392b' : '#1e6b34') + '"/>' +
+        '<text x="' + (x + NW - 15) + '" y="' + (y + 19) + '" font-size="11" text-anchor="middle" fill="#fff" font-weight="700">' + o.refCount + '</text>';
+      if (cur.impl === 'gc10') nodes += '<text x="' + (x + 10) + '" y="' + (y + NH - 5) + '" font-size="10" fill="#555">' + CN[o.gcColor] + '</text>';
+      if (o.buffered) nodes += '<text x="' + (x + NW - 6) + '" y="' + (y + NH - 5) + '" font-size="10" text-anchor="end" fill="#9a5b00" font-weight="700">候选</text>';
+    }
+  });
+  document.getElementById('graph').innerHTML = '<svg width="100%" viewBox="0 0 ' + W + ' ' + H3 + '" style="display:block">' + defs + edges + nodes + '</svg>';
+}
+function syncButtons() {
+  for (const id of Object.keys(SCENARIOS))
+    document.getElementById('scn-' + id).classList.toggle('on', cur.scn === id);
+  document.getElementById('impl-gc9').classList.toggle('on', cur.impl === 'gc9');
+  document.getElementById('impl-gc10').classList.toggle('on', cur.impl === 'gc10');
+  for (const o of ['ok', 'relFirst', 'swapLast'])
+    document.getElementById('order-' + o).classList.toggle(o === 'ok' ? 'on' : 'bad', cur.order === o);
+  document.getElementById('sb-1').classList.toggle('on', cur.scanBlack);
+  document.getElementById('sb-0').classList.toggle('off', !cur.scanBlack);
+  document.getElementById('btn-step').disabled = cur.idx >= cur.run.frames.length - 1;
+  document.getElementById('btn-back').disabled = cur.idx <= 0;
+}
+function stopPlay() {
+  if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
+}
+function stepUi() { cur.idx = Math.min(cur.idx + 1, cur.run.frames.length - 1); render(); }
+function back() { cur.idx = Math.max(cur.idx - 1, 0); render(); }
+function skipPhase() {     /* jump to the next frame of a different phase */
+  const p = cur.run.frames[cur.idx].phase;
+  const j = cur.run.frames.findIndex((f, i) => i > cur.idx && f.phase !== p);
+  cur.idx = j < 0 ? cur.run.frames.length - 1 : j;
+  render();
+}
+function play() {
+  if (cur.timer) { stopPlay(); return; }
+  cur.timer = setInterval(() => {
+    if (cur.idx >= cur.run.frames.length - 1) { stopPlay(); return; }
+    stepUi();
+  }, 800);
+}
+
+document.querySelectorAll('[id^=scn-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.scn = b.id.slice(4); cur.idx = 0; rebuild(); });
+document.getElementById('impl-gc9').onclick = () => { stopPlay(); cur.impl = 'gc9'; rebuild(); };
+document.getElementById('impl-gc10').onclick = () => { stopPlay(); cur.impl = 'gc10'; rebuild(); };
+document.getElementById('order-ok').onclick = () => { stopPlay(); cur.order = 'ok'; rebuild(); };
+document.getElementById('order-relFirst').onclick = () => { stopPlay(); cur.order = 'relFirst'; rebuild(); };
+document.getElementById('order-swapLast').onclick = () => { stopPlay(); cur.order = 'swapLast'; rebuild(); };
+document.getElementById('sb-1').onclick = () => { stopPlay(); cur.scanBlack = true; rebuild(); };
+document.getElementById('sb-0').onclick = () => { stopPlay(); cur.scanBlack = false; rebuild(); };
+document.getElementById('btn-step').onclick = () => { stopPlay(); stepUi(); };
+document.getElementById('btn-back').onclick = () => { stopPlay(); back(); };
+document.getElementById('btn-skip').onclick = () => { stopPlay(); skipPhase(); };
+document.getElementById('btn-reset').onclick = () => { stopPlay(); cur.idx = 0; render(); };
+document.getElementById('btn-play').onclick = play;
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') { stopPlay(); stepUi(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { stopPlay(); back(); e.preventDefault(); }
+  else if (e.key === ' ') { play(); e.preventDefault(); }
+});
+
+if (location.search.indexOf('selftest') >= 0) {
+  document.querySelectorAll('.controls').forEach(c => c.style.display = 'none');
+  runSelfTest(s => { document.getElementById('selftest').textContent = s; });
+  document.getElementById('selftest').style.display = 'block';
+} else {
+  rebuild();
+}
+</script>
+</body>
+</html>

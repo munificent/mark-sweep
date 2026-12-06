@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>复制收集 —— Cheney 半空间扫描（gc3）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 24px;
+         color: #222; background: #fff; max-width: 1000px; }
+  h1 { font-size: 22px; }
+  h3 { font-size: 13px; margin: 12px 0 4px; color: #555; }
+  #blurb { color: #555; min-height: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+              margin: 6px 0; }
+  .controls span { color: #555; font-size: 13px; }
+  .controls .gap { width: 14px; }
+  button { padding: 5px 10px; border: 1px solid #bbb; border-radius: 6px;
+           background: #fff; cursor: pointer; font-size: 13px; }
+  button.on { background: #272b30; color: #fff; border-color: #272b30; }
+  button:disabled { opacity: .4; cursor: default; }
+  #banner { display: none; padding: 10px 14px; border-radius: 8px; margin: 8px 0;
+            font-weight: 600; }
+  #banner.ok { background: #e6f4ea; color: #1e6b34; border: 1px solid #1e6b34; }
+  #banner.crash { background: #fdecea; color: #a1251c; border: 1px solid #a1251c; }
+  .phase { display: inline-block; padding: 3px 10px; border-radius: 12px;
+           font-size: 13px; font-weight: 600; }
+  .phase.MUT { background: #eee; color: #555; }
+  .phase.COPYROOT { background: #98a1ab; color: #fff; }
+  .phase.SCAN { background: #b0743a; color: #fff; }
+  .phase.DONE { background: #2a6fd6; color: #fff; }
+  .phase.CRASH { background: #c0392b; color: #fff; }
+  .phase.END { background: #272b30; color: #fff; }
+  .spaces { display: flex; flex-direction: column; gap: 16px; padding: 12px 12px 8px;
+            border: 1px solid #ddd; border-radius: 8px; background: #fafafa; }
+  .space { display: flex; align-items: flex-start; gap: 10px; }
+  .slabel { width: 128px; flex: none; font-size: 12px; color: #555; padding-top: 17px; }
+  .slabel b { display: block; color: #222; font-size: 13px; }
+  .slots { display: flex; gap: 4px; flex: 1; padding-top: 16px; }
+  .slot { position: relative; flex: 1 1 0; min-width: 0; min-height: 62px; border: 1px solid #555;
+          border-radius: 6px; background: #fff; padding: 3px 4px 12px;
+          font-size: 11px; line-height: 1.3; }
+  .slot.empty { border-style: dashed; border-color: #ccc; background: transparent; }
+  .slot b { display: block; font-size: 12px; }
+  .slot small { color: #888; }
+  .slot i { position: absolute; left: 4px; bottom: 1px; font-style: normal;
+            font-size: 9px; color: #aaa; }
+  .slot.fwd { border: 1px dashed #c0392b; color: #c0392b; background: #fff6f5; }
+  .slot.dead { opacity: .45; }
+  .slot.dead b { text-decoration: line-through; }
+  .slot.hot { outline: 3px solid #e6b800; }
+  .slot .stale { color: #b0743a; }
+  .cur { position: absolute; top: -15px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+  .cur.free { color: #2a6fd6; }
+  .cur.scan { color: #e68a00; }
+  .bar { position: relative; height: 28px; border: 1px solid #999; border-radius: 6px;
+         flex: 1; margin-top: 17px; background: #fff; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: #98a1ab;
+           border-radius: 5px; }
+  .bar.full i { background: #c0392b; }
+  .row { display: flex; gap: 30px; align-items: flex-start; margin-top: 12px; flex-wrap: wrap; }
+  .cell { display: inline-block; padding: 3px 9px; margin: 2px; border-radius: 6px;
+          border: 1px solid #555; font-size: 13px; background: #fff; }
+  .cell small { color: #888; }
+  .cell.top { border-color: #2a6fd6; border-width: 2px; }
+  .cell.hot { background: #ffe9a8; }
+  .cell.stale { border: 1px dashed #c0392b; color: #c0392b; }
+  .empty { color: #aaa; font-size: 13px; }
+  .counts { font-size: 13px; line-height: 1.5; }
+  .legend { color: #666; font-size: 12px; margin: 6px 0; }
+  #narr { margin-top: 12px; padding: 10px 12px; background: #f4f4f6;
+          border-radius: 8px; font-size: 14px; min-height: 20px; }
+  #selftest { background: #222; color: #7CFC00; padding: 12px; border-radius: 8px;
+              font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>复制收集 —— Cheney 半空间扫描（gc3）</h1>
+<p id="blurb"></p>
+<div class="controls">
+  <span>场景：</span><button id="scn-S1">S1 存活者搬家</button>
+  <button id="scn-S2">S2 死者蒸发与环</button><button id="scn-S3">S3 堆溢出</button>
+  <button id="scn-S4">S4 堆满才收集</button>
+  <span class="gap"></span>
+  <button id="btn-reset">⏮</button><button id="btn-back">◀</button>
+  <button id="btn-step">步进 ▶</button><button id="btn-skip">下一阶段 ⏭</button>
+  <button id="btn-play">自动 ▶▶</button>
+</div>
+<div id="banner"></div>
+<div id="spaces" class="spaces"></div>
+<div class="legend" id="legend">实线 = 存活对象 · 红虚线 = 转发 husk（尸体里的 to-space 地址）·
+  淡化删除线 = 死者（从未被访问，原地蒸发）· 橙字 = 字段里暂留的旧地址 ·
+  黄框 = 当前步骤涉及的槽 · <b style="color:#2a6fd6">free</b> = 指针碰撞游标 ·
+  <b style="color:#e68a00">scan</b> = Cheney 扫描游标</div>
+<div class="row">
+  <div><div id="phase" class="phase MUT">mutator</div>
+    <h3>VM 栈（根集合）—— 收集时槽位就地改写</h3><div id="vmstack"></div></div>
+  <div id="locbox"><h3>C 局部变量（<b>不是</b>根，GC 后失效）</h3><div id="locals"></div></div>
+  <div><h3>游标</h3><div id="counts" class="counts"></div></div>
+</div>
+<div id="narr"></div>
+<pre id="selftest" style="display:none"></pre>
+
+<script id="model">
+// Standalone-extractable: NO DOM references below this line.
+// Semantics authority: gc3_copying.c.
+
+const HEAP_MAX_REAL = 4096;     /* gc3_copying.c's HEAP_MAX */
+const HEAP_MAX_TOY = 12;        /* scaled so every slot is visible */
+const S4_ITERS_SHOWN = 410;     /* perfTest runs 1000; frames replay up to the 2nd GC */
+
+const SCENARIOS = {
+  S1: {
+    name: 'S1 存活者搬家', slots: true,
+    blurb: 'test3 的 ((1,2),(3,4))：不标记、不清扫——活着的整体搬进另一块半空间，栈槽改写成新地址。',
+  },
+  S2: {
+    name: 'S2 死者蒸发与环', slots: true,
+    blurb: 'test4：a↔b 成环，n2、n4 失去引用。死者从未被访问（零成本）；环靠尸体里的转发指针闭合。',
+  },
+  S3: {
+    name: 'S3 堆溢出', slots: true,
+    blurb: 'overflowTest（HEAP_MAX 按比例缩到 ' + HEAP_MAX_TOY + '）：堆被全活的链填满后，GC 一个槽也腾不出来。',
+  },
+  S4: {
+    name: 'S4 堆满才收集', slots: false, burst: true,
+    blurb: 'perfTest（HEAP_MAX = 4096，每轮 push 20 / pop 20）：没有自适应阈值，半空间填满才收集，每次只复制活着的十几个。',
+  },
+};
+
+/* An object's address is "space:slot". The corpse of a copied object
+   becomes a FWD husk whose `forward` is the new address. */
+function runScenario(scnId, opts) {
+  opts = opts || {};
+  const snapOn = opts.snap !== false;
+  const scn = SCENARIOS[scnId];
+  const H = scn.slots ? HEAP_MAX_TOY : HEAP_MAX_REAL;
+  const S = { heap: [[], []], space: 0, freeCount: 0, toCount: 0,
+              numObjects: 0, stack: [], locals: [] };
+  const frames = [], log = [];
+  const stats = { copied: 0, fwdHits: 0, order: [] };
+  let phase = 'MUT', scan = 0, detail = true, pending = null, crashed = null;
+  const STOP = {};       /* a failed check(): printf + exit(1) */
+
+  const slot = a => +a.slice(2), sp = a => +a.charAt(0);
+  const at = a => S.heap[sp(a)][slot(a)];
+  const clone = v => JSON.parse(JSON.stringify(v));
+  function snap(desc, x) {
+    if (!snapOn) return;
+    frames.push(Object.assign({
+      desc: desc, phase: phase, crash: null, gcLine: null, outcome: null,
+      heap: scn.slots ? clone(S.heap) : null, heapMax: H,
+      stack: S.stack.slice(), locals: S.locals.slice(),
+      space: S.space, freeCount: S.freeCount, toCount: S.toCount,
+      numObjects: S.numObjects, scan: scan, focus: [],
+    }, x || {}));
+  }
+  const gSnap = (desc, x) => { if (detail) snap(desc, x); };
+  function check(cond, msg) {
+    if (cond) return;
+    crashed = msg;
+    phase = 'CRASH';
+    snap('check(' + (cond ? 'true' : 'false') + ', "' + msg + '") 失败：打印消息并 exit(1)', { crash: msg });
+    throw STOP;
+  }
+
+  /* ---- Mutator: bump allocation, no malloc, no free ---- */
+  function newObject(name, kind) {
+    if (S.freeCount === H) gc(false);
+    if (S.freeCount >= H) check(false, 'Heap overflow!');
+    const i = S.freeCount++;
+    S.heap[S.space][i] = { name: name, kind: kind };
+    S.numObjects++;
+    return S.space + ':' + i;
+  }
+  function bump(kind) {          /* S4: fold mutator ops into one pending frame */
+    if (!pending) pending = { pushes: 0, pops: 0, iters: 0, from: S.freeCount };
+    pending[kind]++;
+  }
+  function flush() {
+    const p = pending;
+    pending = null;
+    if (!p || !snapOn || p.pushes + p.pops === 0) return;
+    phase = 'MUT';
+    snap('mutator：' + p.iters + ' 轮 × (push 20 / pop 20)' +
+         (p.pushes % 20 ? '，再加 ' + (p.pushes % 20) + ' 次 push' : '') +
+         ' —— freeCount ' + p.from + ' → ' + S.freeCount + ' / ' + H +
+         (S.freeCount === H ? '（半空间已满）' : ''));
+  }
+  function pushInt(name, value) {
+    const a = newObject(name, 'INT');
+    at(a).value = value;
+    S.stack.push(a);
+    if (scn.burst) { bump('pushes'); return; }
+    phase = 'MUT';
+    snap('mutator: pushInt(' + value + ') —— newObject：&heap[' + S.space + '][' + slot(a) +
+         ']，freeCount ' + slot(a) + ' → ' + S.freeCount + '（指针碰撞：一次自增，没有 malloc）；入栈', { focus: [a] });
+  }
+  function pushPair(name) {
+    const a = newObject(name, 'PAIR'), o = at(a);
+    o.tail = S.stack.pop();
+    o.head = S.stack.pop();
+    S.stack.push(a);
+    if (scn.burst) { bump('pushes'); return; }
+    phase = 'MUT';
+    snap('mutator: pushPair → ' + name + ' @' + a + ' —— tail = pop() = ' + o.tail +
+         '，head = pop() = ' + o.head + '；入栈', { focus: [a] });
+  }
+  function pop() {
+    const a = S.stack.pop();
+    if (scn.burst) { bump('pops'); return; }
+    phase = 'MUT';
+    snap('mutator: pop ← ' + at(a).name + '(' + a + ') —— 栈槽让出，对象仍躺在原槽：没有 free，"垃圾"只是没人指',
+         { focus: [a] });
+  }
+  function declare(name, addr) {
+    S.locals.push([name, addr]);
+    phase = 'MUT';
+    snap('mutator: Object* ' + name + ' = pushPair(...) —— C 局部变量记下旧地址 ' + addr + '（它不是根，GC 也不会替它改写）');
+  }
+  function setField(name, field, valueName) {
+    const o = S.locals.find(l => l[0] === name);
+    const a = o[1], tgt = S.locals.find(l => l[0] === valueName)[1];
+    const old = at(a)[field];
+    at(a)[field] = tgt;
+    phase = 'MUT';
+    snap('mutator: ' + name + '->' + field + ' = ' + valueName + '（' + tgt + '）—— 原先指向 ' + at(old).name +
+         ' 的唯一引用被覆盖：' + at(old).name + ' 从此不可达，但没有任何回收动作发生');
+  }
+
+  /* ---- copyObject: copy once, leave a forwarding pointer in the corpse ---- */
+  function copyObject(a, via) {
+    const o = at(a), to = 1 - S.space;
+    if (o.kind === 'FWD') {
+      stats.fwdHits++;
+      gSnap(via + ' 指向的 ' + o.name + ' 已是转发 husk → 直接返回 ' + o.forward +
+            '（第二次访问命中尸体里的指针，不再复制）', { focus: [a, o.forward] });
+      return o.forward;
+    }
+    const dst = to + ':' + S.toCount++;
+    S.heap[to][slot(dst)] = { name: o.name, kind: o.kind, value: o.value,
+                              head: o.head, tail: o.tail };   /* *copy = *object */
+    o.kind = 'FWD';
+    o.forward = dst;
+    stats.copied++;
+    stats.order.push(o.name);
+    gSnap(via + ' → ' + o.name + ' 首次访问：复制到 to-space[' + slot(dst) +
+          ']（字段暂留旧地址，等 scan 扫到再改写）；旧副本 ' + a + ' 改写为 husk → ' + dst,
+          { focus: [a, dst] });
+    return dst;
+  }
+
+  function gc(featured) {
+    flush();
+    const before = S.numObjects;
+    const from = S.space, to = 1 - S.space;
+    detail = !!featured;
+    S.toCount = 0;
+    scan = 0;
+    phase = 'COPYROOT';
+    gSnap('gc()：toCount = 0 —— ① 逐个复制根，栈槽就地改写为新地址（对象要搬家，根必须重写）');
+    for (let i = 0; i < S.stack.length; i++) S.stack[i] = copyObject(S.stack[i], '栈槽 ' + i);
+    phase = 'SCAN';
+    gSnap(S.toCount === 0
+      ? '② scan(0) == toCount(0)：没有存活对象，扫描立即结束'
+      : '② Cheney 扫描：scan 从 to-space 底部出发，逐槽把 pair 的字段转发并改写，追赶 free —— 两者相遇即结束（无需标记位）');
+    while (scan < S.toCount) {
+      const i = scan, o = S.heap[to][i];
+      scan++;                       /* &heap[to][scan++] */
+      if (o.kind === 'PAIR') {
+        o.head = copyObject(o.head, 'to[' + i + '] ' + o.name + '.head');
+        o.tail = copyObject(o.tail, 'to[' + i + '] ' + o.name + '.tail');
+      } else {
+        gSnap('scan ' + i + '：' + o.name + ' 是 int，没有字段 —— scan 前进到 ' + scan +
+              '（追赶 free = ' + S.toCount + '）', { focus: [to + ':' + i], scan: i });
+      }
+    }
+    S.space = to;
+    S.freeCount = S.toCount;
+    S.numObjects = S.toCount;
+    const gone = before - S.numObjects;
+    const line = 'Collected ' + gone + ' objects, ' + S.numObjects + ' remaining.';
+    log.push(line);
+    phase = 'DONE';
+    snap((featured
+        ? '③ scan(' + scan + ') 追上 free：每个存活对象恰好复制一次 —— '
+        : 'newObject：freeCount == HEAP_MAX → gc()（过程折叠）—— ') +
+      '空间互换 space ' + from + ' → ' + to + '，freeCount = toCount = ' + S.toCount +
+      ' —— ' + line +
+      (gone > 0 ? '：' + gone + ' 个死者从未被访问，随旧空间整体作废（没有 sweep、没有 free）' : '（没有垃圾可收）'),
+      { gcLine: line });
+    detail = true;
+  }
+  function freeVM() {
+    flush();
+    S.stack.length = 0;
+    phase = 'MUT';
+    snap('freeVM：stackSize = 0 —— 根集合清空，再 gc()');
+    gc(true);
+  }
+
+  /* ---- Scenario scripts (the C tests, op for op) ---- */
+  try {
+    if (scnId === 'S1') {                    /* test3 */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+      pushInt('n3', 3); pushInt('n4', 4); pushPair('b');
+      pushPair('c');
+      gc(true);
+      freeVM();
+    } else if (scnId === 'S2') {             /* test4 */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('a'); declare('a', S.stack[S.stack.length - 1]);
+      pushInt('n3', 3); pushInt('n4', 4); pushPair('b'); declare('b', S.stack[S.stack.length - 1]);
+      setField('a', 'tail', 'b');
+      setField('b', 'tail', 'a');
+      gc(true);
+      phase = 'MUT';
+      const top = S.stack[S.stack.length - 1];
+      snap('断言：从栈顶重取 pair = ' + at(top).name + '(' + top + ') → tail → ' + at(at(top).tail).name +
+        ' → head → ' + at(at(at(top).tail).head).name + ' ≠ NULL —— "Cycle should still close." 通过' +
+        '（C 局部变量 a、b 仍指着旧空间的 husk：已失效）', { focus: [top] });
+      freeVM();
+    } else if (scnId === 'S3') {             /* overflowTest, scaled */
+      pushInt('n0', 0);
+      for (let i = 1; i < H / 2; i++) { pushInt('n' + i, i); pushPair('p' + i); }
+      pushInt('n-1', -1);                    /* fills the semispace exactly */
+      pushInt('n-2', -2);                    /* one past the limit */
+    } else if (scnId === 'S4') {             /* perfTest */
+      const iters = opts.iterations || S4_ITERS_SHOWN;
+      for (let i = 0; i < iters; i++) {
+        for (let j = 0; j < 20; j++) pushInt('i' + i + '_' + j, i);
+        for (let k = 0; k < 20; k++) pop();
+        if (scn.burst && pending) { pending.iters++; if (pending.pushes + pending.pops >= 1000) flush(); }
+      }
+      flush();
+      if (!snapOn) freeVM();                 /* the full run ends as C does */
+    }
+  } catch (e) {
+    if (e !== STOP) throw e;
+  }
+
+  /* ---- Outcome ---- */
+  let outcome;
+  if (scnId === 'S1') {
+    outcome = { kind: 'OK',
+      text: '7 个存活者整体搬进另一块半空间，地址全部改变、栈槽已改写；复制序是广度优先：' +
+            stats.order.join(' → '),
+      evidence: 'gc3_copying 的 Test 3："Collected 0 objects, 7 remaining."' };
+  } else if (scnId === 'S2') {
+    outcome = { kind: 'OK',
+      text: '只复制了 ' + stats.copied + ' 个存活者；n2、n4 从未被访问（成本为零）；环靠转发指针命中 ' +
+            stats.fwdHits + ' 次而闭合',
+      evidence: 'gc3_copying 的 Test 4："Collected 2 objects, 4 remaining." 与 "Cycle should still close."' };
+  } else if (scnId === 'S3') {
+    outcome = { kind: 'CRASH',
+      text: 'HEAP OVERFLOW! —— 半空间被 ' + HEAP_MAX_TOY + ' 个活对象占满，GC 之后一个槽也没腾出来，check 失败退出',
+      evidence: 'gc3_overflow（-DOVERFLOW_TEST，HEAP_MAX = 4096）："Collected 0 objects, 4096 remaining." → "Heap overflow!"，退出码 1' };
+  } else {
+    const full = snapOn ? runScenario('S4', { snap: false, iterations: 1000 }) : { log: log };
+    outcome = { kind: 'OK',
+      text: '20,000 次分配只触发 4 次 GC，每次复制 16 个存活者、蒸发 4080 个死者 —— 成本只跟活集走，与堆大小无关（帧重放到第 ' +
+            S4_ITERS_SHOWN + ' 轮，数字取自模型跑完的全程）',
+      evidence: 'perfTest 实测：4 × "Collected 4080 objects, 16 remaining."，freeVM 时 "Collected 3680 objects, 0 remaining."' };
+    outcome.lines = full.log;
+  }
+  if (crashed) frames[frames.length - 1].outcome = outcome;
+  else {
+    phase = 'END';
+    snap(SCENARIOS[scnId].name + ' 结局 —— ' + log[log.length - 1], { outcome: outcome });
+  }
+  return { frames: frames, log: log, stats: stats, crash: crashed, outcome: outcome };
+}
+
+function runSelfTest(out) {
+  let pass = 0, fail = 0;
+  const lines = [];
+  const t = (cond, msg) => { cond ? pass++ : fail++;
+    lines.push((cond ? 'PASS' : 'FAIL') + ' ' + msg); };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const at = (f, a) => f.heap[+a.charAt(0)][+a.slice(2)];
+
+  // gc() output lines below are transcribed from the real binaries.
+  let r = runScenario('S1');
+  t(eq(r.log, ['Collected 0 objects, 7 remaining.', 'Collected 7 objects, 0 remaining.']),
+    'S1 gc 输出 == C 的 Test 3');
+  t(eq(r.stats.order, ['c', 'a', 'b', 'n1', 'n2', 'n3', 'n4']),
+    'S1 复制序是广度优先（与分配序 n1 n2 a n3 n4 b c 不同）');
+  t(r.stats.copied === 7 && r.stats.fwdHits === 0, 'S1 每个存活对象恰好复制一次');
+  const g = r.frames.find(f => f.gcLine === 'Collected 0 objects, 7 remaining.');
+  t(g.stack[0] === '1:0' && at(g, '1:0').head === '1:1' && at(g, '1:1').head === '1:3',
+    'S1 根槽就地改写（c 0:6 → 1:0），to-space 字段全部指向新地址');
+  t([0, 1, 2, 3, 4, 5, 6].every(i => at(g, '0:' + i).kind === 'FWD'),
+    'S1 旧空间 7 个槽全是转发 husk');
+
+  r = runScenario('S2');
+  t(eq(r.log, ['Collected 2 objects, 4 remaining.', 'Collected 4 objects, 0 remaining.']),
+    'S2 gc 输出 == C 的 Test 4');
+  t(r.stats.copied === 4 && r.stats.fwdHits === 2 &&
+    ['n2', 'n4'].every(n => r.stats.order.indexOf(n) < 0),
+    'S2 只复制 4 个（n2、n4 从未被访问），环的两条边各命中一次转发指针');
+  const k = r.frames.find(f => f.gcLine === 'Collected 2 objects, 4 remaining.');
+  const top = k.stack[k.stack.length - 1];
+  t(at(k, at(k, top).tail).head !== null && at(k, at(k, at(k, top).tail).head).name === 'n1',
+    'S2 环仍闭合：栈顶.tail → a，a.head → n1');
+  t(k.locals.every(l => at(k, l[1]).kind === 'FWD' && k.stack.indexOf(l[1]) < 0),
+    'S2 C 局部变量 a、b 指向 husk：GC 后失效，必须从栈重取');
+
+  r = runScenario('S3');
+  t(r.crash === 'Heap overflow!' && eq(r.log, ['Collected 0 objects, ' + HEAP_MAX_TOY + ' remaining.']),
+    'S3 == gc3_overflow："Collected 0 objects, 4096 remaining." 之后 "Heap overflow!"（HEAP_MAX 同比例缩放）');
+  const last = r.frames[r.frames.length - 1];
+  t(last.freeCount === HEAP_MAX_TOY && last.numObjects === HEAP_MAX_TOY && last.outcome.kind === 'CRASH',
+    'S3 溢出时 freeCount == HEAP_MAX：GC 跑过但无物可收');
+
+  r = runScenario('S4', { snap: false, iterations: 1000 });
+  t(eq(r.log, ['Collected 4080 objects, 16 remaining.', 'Collected 4080 objects, 16 remaining.',
+               'Collected 4080 objects, 16 remaining.', 'Collected 4080 objects, 16 remaining.',
+               'Collected 3680 objects, 0 remaining.']),
+    'S4 全程 gc 输出 == perfTest 实测');
+  const shown = runScenario('S4');
+  t(eq(shown.log, ['Collected 4080 objects, 16 remaining.', 'Collected 4080 objects, 16 remaining.']),
+    'S4 重放段在第二次 GC 处停下');
+
+  lines.push('== ' + pass + ' passed, ' + fail + ' failed ==');
+  if (out) out(lines.join('\n'));
+  return { pass: pass, fail: fail, lines: lines };
+}
+</script>
+
+<script>
+// ---- UI (all DOM references live below this line) ----
+const PHASE = { MUT: 'mutator', COPYROOT: '① 复制根', SCAN: '② scan', DONE: '③ 互换',
+                CRASH: 'exit(1)', END: '结局' };
+let cur = { scn: 'S1', run: null, idx: 0, timer: null };
+
+function rebuild() {
+  cur.run = runScenario(cur.scn);
+  cur.idx = Math.min(cur.idx, cur.run.frames.length - 1);
+  document.getElementById('blurb').textContent = SCENARIOS[cur.scn].blurb;
+  document.getElementById('legend').style.display = SCENARIOS[cur.scn].slots ? '' : 'none';
+  render();
+}
+function render() {
+  const f = cur.run.frames[cur.idx];
+  drawSpaces(f);
+  drawSide(f);
+  document.getElementById('narr').textContent =
+    (cur.idx + 1) + '/' + cur.run.frames.length + '  ' + f.desc;
+  const b = document.getElementById('banner');
+  if (f.outcome) {
+    b.style.display = 'block';
+    b.className = f.outcome.kind === 'CRASH' ? 'crash' : 'ok';
+    b.textContent = (f.outcome.kind === 'CRASH' ? '\u2718 ' : '\u2714 ') + f.outcome.text +
+      ' \u2014\u2014 C 证据：' + f.outcome.evidence;
+  } else b.style.display = 'none';
+  syncButtons();
+}
+
+const duringGc = f => f.phase === 'COPYROOT' || f.phase === 'SCAN';
+function drawSpaces(f) {
+  const box = document.getElementById('spaces');
+  if (!SCENARIOS[cur.scn].slots) {       /* perfTest: 4096 slots, so draw bars */
+    let h = '';
+    for (const s of [0, 1]) {
+      const alloc = s === f.space, used = alloc ? f.freeCount : 0;
+      h += '<div class="space"><div class="slabel">space ' + s + '<b>' +
+        (alloc ? '分配中' : '闲置（下次 GC 的 to-space）') + '</b>已用 ' + used + ' / ' + f.heapMax +
+        '</div><div class="bar' + (used === f.heapMax ? ' full' : '') + '"><i style="width:' +
+        (100 * used / f.heapMax) + '%"></i></div></div>';
+    }
+    box.innerHTML = h;
+    return;
+  }
+  const name = a => { const o = at(f, a); return o ? o.name : '?'; };
+  const stale = a => { const o = at(f, a); return o && o.kind === 'FWD'; };
+  let h = '';
+  for (const s of [0, 1]) {
+    const alloc = s === f.space;
+    const role = alloc ? (duringGc(f) ? 'from · 复制源' : 'from · 分配中')
+                       : (duringGc(f) ? 'to · 复制目标' : '闲置 · 下次的 to-space');
+    h += '<div class="space"><div class="slabel">space ' + s + '<b>' + role + '</b></div><div class="slots">';
+    for (let i = 0; i < f.heapMax; i++) {
+      const a = s + ':' + i, o = f.heap[s][i];
+      let cursors = '';
+      if (alloc && !duringGc(f) && i === f.freeCount) cursors = '<span class="cur free">free</span>';
+      if (alloc && !duringGc(f) && f.freeCount === f.heapMax && i === f.heapMax - 1) cursors = '<span class="cur free">free（满）</span>';
+      if (!alloc && duringGc(f)) {
+        if (i === f.scan && i === f.toCount) cursors = '<span class="cur scan">scan=free</span>';
+        else if (i === f.scan) cursors = '<span class="cur scan">scan</span>';
+        else if (i === f.toCount) cursors = '<span class="cur free">free</span>';
+      }
+      const idx = '<i>' + a + '</i>';
+      const hot = f.focus.indexOf(a) >= 0 ? ' hot' : '';
+      if (!o) {
+        h += '<div class="slot empty">' + cursors + idx + '</div>';
+        continue;
+      }
+      const dead = (!alloc && !duringGc(f) && o.kind !== 'FWD') ? ' dead' : '';
+      if (o.kind === 'INT') {
+        h += '<div class="slot int' + hot + dead + '">' + cursors + '<b>' + o.name + '</b>int ' + o.value + idx + '</div>';
+      } else if (o.kind === 'FWD') {
+        h += '<div class="slot fwd' + hot + '">' + cursors + '<b>' + o.name + '</b>→ ' + o.forward + '<i>' + a + ' husk</i></div>';
+      } else {
+        const fld = (n, v) => '<div>' + n + ' <em' + (stale(v) ? ' class="stale"' : '') + '>' + name(v) +
+          (stale(v) ? ' ⤳ ' + at(f, v).forward : '') + '</em></div>';
+        h += '<div class="slot pair' + hot + dead + '">' + cursors + '<b>' + o.name + '</b>' +
+          fld('head', o.head) + fld('tail', o.tail) + idx + '</div>';
+      }
+    }
+    h += '</div></div>';
+  }
+  box.innerHTML = h;
+}
+function at(f, a) { return a == null ? null : f.heap[+a.charAt(0)][+a.slice(2)]; }
+
+function drawSide(f) {
+  const nm = a => at(f, a).name;
+  document.getElementById('vmstack').innerHTML = !f.heap
+    ? '<span class="empty">栈深 ' + f.stack.length + '（都是 int 根）</span>'
+    : f.stack.length
+    ? f.stack.map(a => '<span class="cell' + (f.focus.indexOf(a) >= 0 ? ' hot' : '') +
+        (a === f.stack[f.stack.length - 1] ? ' top' : '') + '">' + nm(a) + ' <small>' + a + '</small></span>').join('') +
+      '<span class="empty">← 栈顶</span>'
+    : '<span class="empty">（空）</span>';
+  document.getElementById('locbox').style.display = f.locals.length ? '' : 'none';
+  document.getElementById('locals').innerHTML = f.locals.map(l =>
+    '<span class="cell' + (at(f, l[1]).kind === 'FWD' ? ' stale' : '') + '">Object* ' + l[0] + ' → ' + l[1] +
+    (at(f, l[1]).kind === 'FWD' ? '（husk，已失效）' : '') + '</span>').join('');
+  document.getElementById('counts').innerHTML =
+    'space = ' + f.space + '<br>freeCount = ' + f.freeCount +
+    (duringGc(f) ? '<br>toCount = ' + f.toCount + '<br>scan = ' + f.scan : '') +
+    '<br>numObjects = ' + f.numObjects + ' / ' + f.heapMax;
+  const st = document.getElementById('phase');
+  st.textContent = PHASE[f.phase];
+  st.className = 'phase ' + f.phase;
+}
+
+function syncButtons() {
+  for (const id of Object.keys(SCENARIOS))
+    document.getElementById('scn-' + id).classList.toggle('on', cur.scn === id);
+  document.getElementById('btn-step').disabled = cur.idx >= cur.run.frames.length - 1;
+  document.getElementById('btn-back').disabled = cur.idx <= 0;
+}
+function stopPlay() {
+  if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
+}
+function step() { cur.idx = Math.min(cur.idx + 1, cur.run.frames.length - 1); render(); }
+function back() { cur.idx = Math.max(cur.idx - 1, 0); render(); }
+function skipPhase() {     /* jump to the next frame of a different phase */
+  const p = cur.run.frames[cur.idx].phase;
+  const j = cur.run.frames.findIndex((f, i) => i > cur.idx && f.phase !== p);
+  cur.idx = j < 0 ? cur.run.frames.length - 1 : j;
+  render();
+}
+function play() {
+  if (cur.timer) { stopPlay(); return; }
+  cur.timer = setInterval(() => {
+    if (cur.idx >= cur.run.frames.length - 1) { stopPlay(); return; }
+    step();
+  }, 700);
+}
+
+document.querySelectorAll('[id^=scn-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.scn = b.id.slice(4); cur.idx = 0; rebuild(); });
+document.getElementById('btn-step').onclick = () => { stopPlay(); step(); };
+document.getElementById('btn-back').onclick = () => { stopPlay(); back(); };
+document.getElementById('btn-skip').onclick = () => { stopPlay(); skipPhase(); };
+document.getElementById('btn-reset').onclick = () => { stopPlay(); cur.idx = 0; render(); };
+document.getElementById('btn-play').onclick = play;
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') { stopPlay(); step(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { stopPlay(); back(); e.preventDefault(); }
+  else if (e.key === ' ') { play(); e.preventDefault(); }
+});
+
+if (location.search.indexOf('selftest') >= 0) {
+  /* Diagnostic mode: no interactive run is built (cur.run stays null),
+     so the controls stay hidden rather than armed and crashing. */
+  document.querySelectorAll('.controls').forEach(c => c.style.display = 'none');
+  runSelfTest(s => { document.getElementById('selftest').textContent = s; });
+  document.getElementById('selftest').style.display = 'block';
+} else {
+  rebuild();
+}
+</script>
+</body>
+</html>

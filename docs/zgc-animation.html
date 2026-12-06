@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>染色指针 + 读屏障 —— ZGC 的惰性治愈（gc8）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", sans-serif; margin: 24px;
+         color: #222; background: #fff; max-width: 1000px; }
+  h1 { font-size: 22px; }
+  h3 { font-size: 13px; margin: 12px 0 4px; color: #555; }
+  #blurb { color: #555; min-height: 20px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+              margin: 6px 0; }
+  .controls span { color: #555; font-size: 13px; }
+  .controls .gap { width: 14px; }
+  button { padding: 5px 10px; border: 1px solid #bbb; border-radius: 6px;
+           background: #fff; cursor: pointer; font-size: 13px; }
+  button.on { background: #272b30; color: #fff; border-color: #272b30; }
+  button.off { background: #c0392b; color: #fff; border-color: #c0392b; }
+  button:disabled { opacity: .4; cursor: default; }
+  #banner { display: none; padding: 10px 14px; border-radius: 8px; margin: 8px 0;
+            font-weight: 600; }
+  #banner.ok { background: #e6f4ea; color: #1e6b34; border: 1px solid #1e6b34; }
+  #banner.crash { background: #fdecea; color: #a1251c; border: 1px solid #a1251c; }
+  .phase { display: inline-block; padding: 3px 10px; border-radius: 12px;
+           font-size: 13px; font-weight: 600; }
+  .phase.MUT { background: #eee; color: #555; }
+  .phase.LOAD { background: #2a6fd6; color: #fff; }
+  .phase.HEAL { background: #98a1ab; color: #fff; }
+  .phase.ROOTS { background: #b0743a; color: #fff; }
+  .phase.SCAN { background: #b0743a; color: #fff; }
+  .phase.FLIP { background: #7a4fa3; color: #fff; }
+  .phase.CRASH { background: #c0392b; color: #fff; }
+  .phase.END { background: #272b30; color: #fff; }
+  .spaces { display: flex; flex-direction: column; gap: 16px; padding: 12px 12px 8px;
+            border: 1px solid #ddd; border-radius: 8px; background: #fafafa; }
+  .space { display: flex; align-items: flex-start; gap: 10px; }
+  .slabel { width: 150px; flex: none; font-size: 12px; color: #555; padding-top: 17px; }
+  .slabel b { display: block; color: #222; font-size: 13px; }
+  .slots { display: flex; gap: 4px; flex: 1; padding-top: 16px; }
+  .slot { position: relative; flex: 1 1 0; min-width: 0; min-height: 66px; border: 1px solid #555;
+          border-radius: 6px; background: #fff; padding: 3px 3px 12px;
+          font-size: 11px; line-height: 1.3; overflow: hidden; }
+  .slot.empty { border-style: dashed; border-color: #ccc; background: transparent; }
+  .slot b { display: block; font-size: 12px; }
+  .slot i { position: absolute; left: 4px; bottom: 1px; font-style: normal;
+            font-size: 9px; color: #aaa; }
+  .slot.fwd { border: 1px dashed #c0392b; color: #c0392b; background: #fff6f5; }
+  .slot.dead { opacity: .45; }
+  .slot.dead b { text-decoration: line-through; }
+  .slot.hot { outline: 3px solid #e6b800; }
+  .cur { position: absolute; top: -15px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+  .cur.free { color: #2a6fd6; } .cur.scan { color: #e68a00; }
+  /* colored pointers: c0 = blue view, c1 = amber view */
+  .ptr { display: inline-block; padding: 0 3px; border-radius: 4px; font-weight: 600;
+         font-size: 10px; white-space: nowrap; }
+  .ptr.c0 { background: #dbe9fb; color: #1d4fa3; }
+  .ptr.c1 { background: #fbe9c9; color: #9a5b00; }
+  .ptr.stale { outline: 1px dashed #c0392b; outline-offset: 1px; }
+  .bar { position: relative; height: 14px; border: 1px solid #999; border-radius: 6px;
+         flex: 1; margin-top: 17px; background: #fff; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: #98a1ab; border-radius: 5px; }
+  .bar.full i { background: #c0392b; }
+  #tallies { display: flex; flex-wrap: wrap; gap: 8px 22px; align-items: flex-start; padding: 10px 14px;
+             border: 1px solid #ddd; border-radius: 8px; background: #fafafa; margin: 8px 0; }
+  .stat small { display: block; color: #666; font-size: 11px; }
+  .stat b { font-size: 16px; }
+  .view { display: inline-block; min-width: 74px; text-align: center; padding: 2px 8px; border-radius: 6px;
+          font-size: 14px; font-weight: 600; }
+  .view.c0 { background: #dbe9fb; color: #1d4fa3; } .view.c1 { background: #fbe9c9; color: #9a5b00; }
+  .row { display: flex; gap: 30px; align-items: flex-start; margin-top: 12px; flex-wrap: wrap; }
+  .cell { display: inline-block; padding: 3px 9px; margin: 2px; border-radius: 6px;
+          border: 1px solid #555; font-size: 13px; background: #fff; }
+  .cell small { color: #888; }
+  .cell.top { border-color: #2a6fd6; border-width: 2px; }
+  .cell.hot { background: #ffe9a8; }
+  .cell.stale { border: 1px dashed #c0392b; color: #c0392b; }
+  .empty { color: #aaa; font-size: 13px; }
+  #loadbox { flex: 1; min-width: 300px; padding: 8px 12px; border: 1px solid #ddd; border-radius: 8px;
+             background: #f4f6fa; font-size: 13px; line-height: 1.5; min-height: 64px; }
+  #loadbox b { color: #2a52a3; }
+  .legend { color: #666; font-size: 12px; margin: 6px 0; }
+  #narr { margin-top: 12px; padding: 10px 12px; background: #f4f4f6;
+          border-radius: 8px; font-size: 14px; min-height: 20px; }
+  #selftest { background: #222; color: #7CFC00; padding: 12px; border-radius: 8px;
+              font-size: 12px; overflow-x: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>染色指针 + 读屏障 —— ZGC 的惰性治愈（gc8）</h1>
+<p id="blurb"></p>
+<div class="controls">
+  <span>场景：</span><button id="scn-S1">S1 惰性治愈</button>
+  <button id="scn-S2">S2 剃刀情况</button><button id="scn-S3">S3 治愈纪律循环</button>
+  <button id="scn-S4">S4 快路径</button><button id="scn-S5">S5 环经治愈闭合</button>
+  <button id="scn-S6">S6 perfTest</button>
+</div>
+<div class="controls">
+  <span>读屏障：</span><button id="bar-1">loadRef（默认）</button>
+  <button id="bar-0">LOAD_BARRIER_OFF（gc8_bo）</button>
+  <span class="gap"></span>
+  <button id="btn-reset">⏮</button><button id="btn-back">◀</button>
+  <button id="btn-step">步进 ▶</button><button id="btn-skip">下一阶段 ⏭</button>
+  <button id="btn-play">自动 ▶▶</button>
+</div>
+<div id="banner"></div>
+<div id="spaces" class="spaces"></div>
+<div class="legend">字段里存的是<b>带颜色位的指针</b>：<span class="ptr c0">c0</span> /
+  <span class="ptr c1">c1</span> 是存入时的视图颜色；与当前视图不同的（红虚线框）就是<b>陈旧</b>，一次比较即知 ·
+  红虚线槽 = 旧空间里的转发 husk（尸体里存着新地址，充当转发表）· 淡化 = 死者 ·
+  黄框 = 当前步骤涉及的槽</div>
+<div id="tallies"></div>
+<div class="row">
+  <div><div id="phase" class="phase MUT">mutator</div>
+    <h3>VM 栈（根）—— 停顿时立即治愈，不带颜色</h3><div id="vmstack"></div></div>
+  <div id="locbox"><h3>C 局部变量（跨停顿持有的旧地址）</h3><div id="locals"></div></div>
+</div>
+<div class="row"><div id="loadbox"><b>读屏障判定</b>：<span id="loadtrace">（还没有字段读取）</span></div></div>
+<div id="narr"></div>
+<pre id="selftest" style="display:none"></pre>
+
+<script id="model">
+// Standalone-extractable: NO DOM references below this line.
+// Semantics authority: gc8_zgc.c.
+
+const HEAP_MAX_REAL = 4096;     /* gc8_zgc.c's HEAP_MAX */
+const HEAP_MAX_TOY = 12;
+
+const SCENARIOS = {
+  S1: { name: 'S1 惰性治愈', slots: true,
+    blurb: 'test3：停顿只搬对象、只治愈根。堆字段的指针留到 mutator 读它的时候，由读屏障就地治愈。' },
+  S2: { name: 'S2 剃刀情况', slots: true,
+    blurb: 'test5（杀手测试）：把 C 局部变量里的旧空间地址存进字段——存入时染的是当前颜色，颜色比较放行，只有 husk 检查能救。' },
+  S3: { name: 'S3 治愈纪律循环', slots: true,
+    blurb: 'test6：停顿后一个字段都不读，一直分配到下一次停顿。下次停顿开头的 healAll 替你把陈旧字段治愈；视图一翻转，又全部重新陈旧。' },
+  S4: { name: 'S4 快路径', slots: true,
+    blurb: 'test7：治愈过的槽位颜色是当前视图、目标也没搬迁——之后的每次读取都走快路径，不再治愈。' },
+  S5: { name: 'S5 环经治愈闭合', slots: true,
+    blurb: 'test4：a↔b 成环。停顿后两边字段都陈旧，两次读取、两次治愈，环重新闭合。' },
+  S6: { name: 'S6 perfTest', slots: false, burst: true,
+    blurb: '1000 轮 × (push 20 / pop 20)：纯 int 负载没有任何指针字段可读——搬迁照常发生，治愈次数是 0。' },
+};
+
+/* What the barrier-free build prints, test by test. S2 is the repo's own
+   gc8_bo; the others were built one test at a time with -DLOAD_BARRIER_OFF
+   (gc8_bo's main() skips those tests so its failure lands on test5). */
+const OFF_WHY = {
+  S1: '读到的是旧空间里的 husk',
+  S2: '读到的是旧空间里的 husk，字段永远等不到治愈',
+  S3: 'healAll 也走 loadRef —— 停顿开头的扫除一次都治愈不了',
+  S4: '第一次读取就拿到 husk，根本进不了快路径',
+  S5: '环闭合在旧空间的尸体上，而不是存活副本上',
+};
+const OFF_EVIDENCE = {
+  S1: 'gc8_zgc.c 的 Test 3 单独以 -DLOAD_BARRIER_OFF 编译："Relocated 7 objects." → "Inner pair should survive."，退出码 1',
+  S2: 'gc8_bo（-DLOAD_BARRIER_OFF）的 Test 5："Relocated 3 objects." → "Healed pointer reads correctly."，退出码 1',
+  S3: 'gc8_zgc.c 的 Test 6 单独以 -DLOAD_BARRIER_OFF 编译："Relocated 3 objects." → "Relocated 4 objects." → "The sweep counted both lazy heals."，退出码 1',
+  S4: 'gc8_zgc.c 的 Test 7 单独以 -DLOAD_BARRIER_OFF 编译："Relocated 3 objects." → "Fast-path loads read correctly."，退出码 1',
+  S5: 'gc8_zgc.c 的 Test 4 单独以 -DLOAD_BARRIER_OFF 编译："Relocated 4 objects." → "Cycle should close through healing."，退出码 1',
+};
+
+/* A heap field holds a colored pointer {addr, color}; the stack holds
+   untagged addresses (roots are healed eagerly). addr is "space:slot". */
+function runScenario(scnId, opts) {
+  opts = opts || {};
+  const snapOn = opts.snap !== false;
+  const barrier = opts.barrier !== false;
+  const scn = SCENARIOS[scnId];
+  const H = scn.slots ? HEAP_MAX_TOY : HEAP_MAX_REAL;
+  const S = { heap: [[], []], space: 0, freeCount: 0, toCount: 0, stack: [],
+              color: 0, healCount: 0, relocateCount: 0 };
+  const frames = [], log = [];
+  let phase = 'MUT', scan = 0, bar = null, detail = true, crashed = null, pending = 0;
+  const locals = [];
+  const STOP = {};
+
+  const sp = a => +a.charAt(0), slot = a => +a.slice(2);
+  const at = a => S.heap[sp(a)][slot(a)];
+  const nm = a => a === null ? 'NULL' : at(a).name;
+  const clone = v => JSON.parse(JSON.stringify(v));
+  /* What a raw C read through a stale pointer sees: a husk's union holds
+     the forwarding address, so its "value" is pointer bits, not data. */
+  const valueOf = a => at(a).kind === 'FWD' ? GARBAGE : at(a).value;
+  const GARBAGE = { garbage: true };
+
+  function snap(desc, x) {
+    if (!snapOn) return;
+    frames.push(Object.assign({
+      desc: desc, phase: phase, gcLine: null, outcome: null, crash: null,
+      heap: scn.slots ? clone(S.heap) : null, heapMax: H,
+      space: S.space, freeCount: S.freeCount, toCount: S.toCount, scan: scan,
+      stack: S.stack.slice(), locals: locals.slice(), color: S.color,
+      healCount: S.healCount, relocateCount: S.relocateCount,
+      barrierTrace: bar, focus: [],
+    }, x || {}));
+  }
+  const dSnap = (desc, x) => { if (detail) snap(desc, x); };
+  function check(cond, msg) {
+    if (cond) return;
+    crashed = msg;
+    phase = 'CRASH';
+    snap('check(' + (cond ? 'true' : 'false') + ', "' + msg + '") 失败：打印消息并 exit(1)', { crash: msg });
+    throw STOP;
+  }
+
+  /* ---- Mutator: stores carry the view color; loads do the healing ---- */
+  function newObject(name, kind) {
+    if (S.freeCount === H) relocate('newObject：freeCount == HEAP_MAX');
+    if (S.freeCount >= H) { check(false, 'Heap overflow!'); return null; }
+    const a = S.space + ':' + S.freeCount++;
+    S.heap[S.space][S.freeCount - 1] = { name: name, kind: kind, head: null, tail: null };
+    return a;
+  }
+  function pushInt(name, value) {
+    const a = newObject(name, 'INT');
+    at(a).value = value;
+    S.stack.push(a);
+    if (scn.burst) { pending++; return; }
+    phase = 'MUT';
+    bar = null;
+    snap('mutator: pushInt(' + value + ') → ' + name + ' @' + a + '（bump：freeCount ' + slot(a) + ' → ' +
+         S.freeCount + '），入栈', { focus: [a] });
+  }
+  function pushPair(name) {
+    const a = newObject(name, 'PAIR'), o = at(a);
+    const tail = S.stack.pop(), head = S.stack.pop();
+    setTail(a, tail); setHead(a, head);
+    S.stack.push(a);
+    if (scn.burst) return;
+    phase = 'MUT';
+    bar = null;
+    snap('mutator: pushPair → ' + name + ' @' + a + '：head = pop() = ' + nm(head) + '，tail = pop() = ' + nm(tail) +
+         '；两次存入都染上当前视图颜色 c' + S.color + '；入栈', { focus: [a] });
+  }
+  function pop() { S.stack.pop(); if (scn.burst) pending++; }
+  function store(pair, field, value) {
+    at(pair)[field] = value === null ? null : { addr: value, color: S.color };
+    bar = { label: '&' + at(pair).name + '->' + field, kind: 'store',
+            text: 'objectSet：存入侧只染色 —— 槽位 ← ' +
+              (value === null ? 'NULL（不着色）' : '(' + value + ', c' + S.color + ')') +
+              (value !== null && at(value).kind === 'FWD' ? '；这个地址上已是 husk，但存入不检查、不治愈' : '') +
+              '；healCount 仍是 ' + S.healCount };
+  }
+  function setHead(pair, value) { store(pair, 'head', value); }
+  function setTail(pair, value) { store(pair, 'tail', value); }
+  function objectSet(pair, field, value, note) {
+    store(pair, field, value);
+    phase = 'MUT';
+    snap('mutator: objectSet' + (field === 'head' ? 'Head' : 'Tail') + '(' + at(pair).name + ', ' + nm(value) + ') —— 存入侧只染色：' +
+         (value === null ? 'NULL 不着色' : '把 ' + value + ' 染上当前视图颜色 c' + S.color + ' 存进槽位' + (at(value).kind === 'FWD' ? '（注意：这个地址上已是 husk）' : '')) +
+         '；存入不治愈' + (note ? '（' + note + '）' : ''), { focus: [pair, value] });
+  }
+
+  /* ---- loadRef: the only way to read a heap field ---- */
+  function loadRef(owner, field) {
+    const label = '&' + at(owner).name + '->' + field;
+    /* A husk's union overlays `forward` on `head` (and on the int
+       `value`); its `tail` is left as it was. */
+    const ptr = field === 'head' && at(owner).kind === 'FWD' ? { addr: at(owner).forward, color: 0 } : at(owner)[field];
+    if (ptr === null) {
+      bar = { label: label, kind: 'null', text: '槽位是 NULL —— 不着色、不治愈，直接返回 NULL' };
+      return null;
+    }
+    let a = ptr.addr;
+    const colorOk = ptr.color === S.color, husk = at(a).kind === 'FWD';
+    if (!barrier) {
+      bar = { label: label, kind: 'off', text: 'LOAD_BARRIER_OFF：裸读。直接返回槽位里的地址 ' + a + ' 上的东西' +
+        (husk ? ' —— 那是一具 husk（尸体），不是对象' : '') };
+      return a;
+    }
+    if (!colorOk || husk) {
+      if (husk) a = at(a).forward;
+      at(owner)[field] = { addr: a, color: S.color };
+      S.healCount++;
+      bar = { label: label, kind: 'heal', text: '槽位存 (' + ptr.addr + ', c' + ptr.color + ')；当前视图 c' + S.color +
+        '。颜色比较' + (colorOk ? '通过（存入时染的就是当前色）' : '不通过') + '；husk 检查' + (husk ? '命中（目标已搬迁）' : '未命中') +
+        ' → 慢路径：经转发表取新地址 ' + a + '，槽位就地改写为 (' + a + ', c' + S.color + ')，healCount = ' + S.healCount };
+    } else {
+      bar = { label: label, kind: 'fast', text: '槽位存 (' + ptr.addr + ', c' + ptr.color + ')；当前视图 c' + S.color +
+        '。颜色比较通过；husk 检查未命中 → 快路径：直接返回 ' + a + '，不治愈' };
+    }
+    return a;
+  }
+  /* A mutator read: one frame per loadRef. */
+  function read(owner, field, why) {
+    phase = 'LOAD';
+    const r = loadRef(owner, field);
+    snap('mutator: ' + (why || 'loadRef(' + bar.label + ')') + ' —— ' + bar.text, { focus: [owner].concat(r ? [r] : []) });
+    return r;
+  }
+
+  /* ---- relocate(): the pause ---- */
+  function copyObject(a, via) {
+    if (a === null) return null;
+    const o = at(a), to = 1 - S.space;
+    if (o.kind === 'FWD') {
+      dSnap(via + '：' + o.name + ' 已是 husk → 返回转发地址 ' + o.forward + '（不重复复制）', { focus: [a, o.forward] });
+      return o.forward;
+    }
+    const dst = to + ':' + S.toCount++;
+    S.heap[to][slot(dst)] = Object.assign({}, o);     /* *copy = *object：字段原样照抄（旧地址、旧颜色） */
+    o.kind = 'FWD';
+    o.forward = dst;
+    dSnap(via + '：' + o.name + ' 首次访问 → 复制到 to-space[' + slot(dst) + ']；旧副本 ' + a + ' 变 husk → ' + dst,
+          { focus: [a, dst] });
+    return dst;
+  }
+  function relocate(via) {
+    if (scn.burst && pending) {
+      phase = 'MUT';
+      snap('mutator：' + pending + ' 次 push / pop —— freeCount ' + S.freeCount + ' / ' + H + '（触顶）');
+      pending = 0;
+    }
+    detail = scn.slots;
+    const from = S.space, to = 1 - S.space;
+    phase = 'HEAL';
+    dSnap((via ? via + ' → ' : '') + '停顿开始：healAll() —— 扫一遍当前空间的 pair 字段，把上一轮停顿遗留的陈旧字段治愈（旧空间还完整，husk 仍是有效转发表）');
+    for (let i = 0; i < S.freeCount; i++) {
+      const a = S.space + ':' + i;
+      if (at(a).kind !== 'PAIR') continue;
+      read(a, 'head', 'healAll：loadRef(&' + at(a).name + '.head)');
+      read(a, 'tail', 'healAll：loadRef(&' + at(a).name + '.tail)');
+    }
+    S.relocateCount++;
+    S.toCount = 0;
+    scan = 0;
+    phase = 'ROOTS';
+    dSnap('根阶段（唯一的 STW）：逐个复制根，栈槽立即改写为新地址，不带颜色');
+    for (let i = 0; i < S.stack.length; i++) {
+      const fromAddr = S.stack[i];
+      S.stack[i] = copyObject(fromAddr, '栈槽 ' + i + '（根 ' + nm(fromAddr) + '）');
+    }
+    phase = 'SCAN';
+    dSnap('并发搬迁的模拟：scan 扫 to-space —— 只复制、只遍历，绝不改写字段（返回值直接丢弃）');
+    while (scan < S.toCount) {
+      const i = scan, a = to + ':' + scan, o = at(a);
+      scan++;
+      if (o.kind === 'PAIR') {
+        copyObject(o.head.addr, 'scan ' + i + ' ' + o.name + '.head');
+        copyObject(o.tail.addr, 'scan ' + i + ' ' + o.name + '.tail');
+        dSnap('scan ' + i + '：' + o.name + ' 的 head、tail 都处理过了，但字段一个没改：仍存旧空间地址、旧颜色 —— 留给读屏障', { focus: [a], scan: i });
+      } else {
+        dSnap('scan ' + i + '：' + o.name + ' 是 int，没有字段 —— scan 前进到 ' + scan, { focus: [a], scan: i });
+      }
+    }
+    S.space = to;
+    S.freeCount = S.toCount;
+    S.color = 1 - S.color;
+    const line = 'Relocated ' + S.toCount + ' objects.';
+    log.push(line);
+    phase = 'FLIP';
+    bar = null;
+    snap('空间互换 space ' + from + ' → ' + to + '，freeCount = ' + S.freeCount + '；视图颜色翻转 → c' + S.color +
+         '：复制体的字段全带旧颜色，一次比较即判陈旧；旧空间保留当转发表 —— ' + line, { gcLine: line });
+  }
+
+  /* ---- Scenario scripts (the C tests, op for op) ---- */
+  try {
+    if (scnId === 'S1') {                    /* test3 */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+      pushInt('n3', 3); pushInt('n4', 4); pushPair('b');
+      pushPair('c');
+      relocate();
+      const outer = S.stack[S.stack.length - 1];
+      const inner = read(outer, 'tail', 'inner = loadRef(&outer->tail)');
+      check(at(inner).kind === 'PAIR', 'Inner pair should survive.');
+      const leaf = read(inner, 'tail', 'loadRef(&inner->tail)->value');
+      check(valueOf(leaf) === 4, 'Leaf values should survive.');
+    } else if (scnId === 'S2') {             /* test5 */
+      pushInt('n2', 2); pushInt('v', 42); pushPair('q');
+      const victim = at(S.stack[S.stack.length - 1]).tail.addr;   /* untag(q->tail): C-held */
+      locals.push(['Object* victim', victim]);
+      check(S.healCount === 0, 'No heals before the first pause.');
+      relocate();
+      const moved = S.stack[S.stack.length - 1];
+      check(at(moved).tail.color !== S.color, 'The field should still be stale-colored.');
+      let t = read(moved, 'tail', 'tail = loadRef(&moved->tail)');
+      check(valueOf(t) === 42, 'Healed pointer reads correctly.');
+      check(at(moved).tail.color === S.color, 'Healing should re-color the slot.');
+      check(S.healCount === 1, 'One heal counted.');
+      objectSet(moved, 'tail', victim, '剃刀情况：存的是 C 局部变量里的旧空间地址');
+      check(S.healCount === 1, "Stores don't heal.");
+      t = read(moved, 'tail', 'healed = loadRef(&moved->tail)');
+      check(valueOf(t) === 42, 'The husk check must catch fresh-colored stale.');
+      check(S.healCount === 2, 'Razor-case heal counted.');
+    } else if (scnId === 'S3') {             /* test6 */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('p');
+      relocate();
+      pushInt('z', 0);
+      let i = 0;
+      while (S.relocateCount === 1 && i < 10000) {
+        pushInt('g' + i, i);
+        pop();
+        /* The push frame already exists; say what the pop made of it. */
+        frames[frames.length - 1].desc = frames[frames.length - 1].desc.replace('，入栈', '，随即 pop() —— 只留垃圾，不读任何字段');
+        i++;
+      }
+      check(S.relocateCount === 2, 'The fill should trigger the second pause.');
+      check(S.healCount === 2, 'The sweep counted both lazy heals.');
+      const pair = S.stack[S.stack.length - 2];
+      const h = read(pair, 'head', 'loadRef(&pair->head)->value');
+      check(valueOf(h) === 1, 'Swept fields read correctly.');
+      const t = read(pair, 'tail', 'loadRef(&pair->tail)->value');
+      check(valueOf(t) === 2, 'Swept fields read correctly.');
+      check(S.healCount === 4, 'Post-pause reads heal the new staleness.');
+    } else if (scnId === 'S4') {             /* test7 */
+      pushInt('n1', 5); pushInt('n2', 6); pushPair('p');
+      relocate();
+      const pair = S.stack[S.stack.length - 1];
+      const first = read(pair, 'tail', 'first = loadRef(&pair->tail)');
+      check(valueOf(first) === 6, 'Fast-path loads read correctly.');
+      const heals = S.healCount;
+      phase = 'LOAD';
+      bar = { label: '&pair->tail', kind: 'fast', text: '之后 100 次 loadRef(&pair->tail)：全部快路径，healCount 一直是 ' + S.healCount };
+      snap('mutator: 重复 loadRef(&pair->tail) ×100 —— 治愈过的槽位颜色已是当前视图、目标未搬迁：每次都走快路径，healCount 不变', { focus: [pair] });
+      check(at(pair).tail.addr === first, 'Repeated loads are stable.');
+      check(S.healCount === heals, 'The fast path never heals.');
+      objectSet(pair, 'tail', null, 'NULL 不着色');
+      const n = read(pair, 'tail', 'loadRef(&pair->tail) == NULL');
+      check(n === null, 'NULL stays NULL.');
+    } else if (scnId === 'S5') {             /* test4 */
+      pushInt('n1', 1); pushInt('n2', 2); pushPair('a');
+      pushInt('n3', 3); pushInt('n4', 4); pushPair('b');
+      const a = S.stack[0], b = S.stack[S.stack.length - 1];
+      objectSet(a, 'tail', b, '成环：a->tail = b');
+      objectSet(b, 'tail', a, '成环：b->tail = a');
+      relocate();
+      const pair = S.stack[S.stack.length - 1];
+      const through = read(pair, 'tail', 'through = loadRef(&pair->tail)');
+      const back = read(through, 'tail', 'loadRef(&through->tail) == pair ?');
+      check(back === pair, 'Cycle should close through healing.');
+    } else if (scnId === 'S6') {             /* perfTest */
+      for (let i = 0; i < 1000; i++) {
+        for (let j = 0; j < 20; j++) pushInt('i' + i + '_' + j, i);
+        for (let k = 0; k < 20; k++) pop();
+      }
+      if (pending) { phase = 'MUT'; snap('mutator：' + pending + ' 次 push / pop'); pending = 0; }
+      const line = S.relocateCount + ' relocations, ' + S.healCount + ' heals.';
+      log.push(line);
+      phase = 'DONE';
+      snap(line + ' —— perfTest 打印的最终统计', { gcLine: line });
+      check(S.relocateCount >= 1, 'The workload should relocate.');
+    }
+  } catch (e) {
+    if (e !== STOP) throw e;
+  }
+
+  /* ---- Outcome ---- */
+  const last = log[log.length - 1];
+  let outcome;
+  if (scnId === 'S2') {
+    outcome = crashed
+      ? { kind: 'CRASH',
+          text: '读屏障被编译掉：loadRef 退化成裸读，返回旧空间里的 husk —— 读到的不是 42。字段永远等不到治愈',
+          evidence: 'gc8_bo（-DLOAD_BARRIER_OFF）的 Test 5："Relocated 3 objects." → "' + crashed + '"，退出码 1' }
+      : { kind: 'OK',
+          text: '停顿没有碰任何堆字段：一次读治愈一个；C 局部变量的旧地址染着当前颜色混进来，也被 husk 检查拦下（healCount = ' + S.healCount + '）',
+          evidence: 'gc8_zgc 的 Test 5："Relocated 3 objects."（"The field should still be stale-colored." / "Healing should re-color the slot." / "The husk check must catch fresh-colored stale."）' };
+  } else if (crashed) {
+    outcome = { kind: 'CRASH', text: '没有读屏障，loadRef 退化成裸读：' + OFF_WHY[scnId] + ' —— "' + crashed + '"',
+      evidence: OFF_EVIDENCE[scnId] };
+  } else if (scnId === 'S1') {
+    outcome = { kind: 'OK',
+      text: '停顿只做了复制 + 治愈根；堆字段留在原地等读：7 个对象里只有被读到的 2 个字段各治愈一次',
+      evidence: 'gc8_zgc 的 Test 3："Relocated 7 objects."（"Inner pair should survive." / "Leaf values should survive."）' };
+  } else if (scnId === 'S3') {
+    outcome = { kind: 'OK',
+      text: '一个字段都没读：第二次停顿开头的 healAll 治愈了 2 个陈旧字段；视图再翻转后读，又治愈 2 次——每个停顿都重复这套纪律',
+      evidence: 'gc8_zgc 的 Test 6："Relocated 3 objects." → "Relocated 4 objects."；healCount 2 → 4（"The sweep counted both lazy heals." / "Post-pause reads heal the new staleness."）' };
+  } else if (scnId === 'S4') {
+    outcome = { kind: 'OK',
+      text: '治愈一次之后，100 次重复读取全部走快路径，healCount 纹丝不动；NULL 直接透传',
+      evidence: 'gc8_zgc 的 Test 7："Relocated 3 objects."（"The fast path never heals." / "NULL stays NULL."）' };
+  } else if (scnId === 'S5') {
+    outcome = { kind: 'OK',
+      text: '环的两条边在停顿后都是陈旧的；两次读取、两次治愈，b\′->tail->tail 重新指回 b\′',
+      evidence: 'gc8_zgc 的 Test 4："Relocated 4 objects."（"Cycle should close through healing."）' };
+  } else {
+    outcome = { kind: 'OK',
+      text: '搬迁 ' + S.relocateCount + ' 次、治愈 ' + S.healCount + ' 次：没有指针字段就没有治愈工作，读屏障的开销只落在真正读引用的地方',
+      evidence: 'gc8_zgc 的 perfTest 实测：4 × "Relocated 16 objects."，"' + last + '"' };
+  }
+  if (snapOn && frames.length) {
+    if (crashed || scnId === 'S6') frames[frames.length - 1].outcome = outcome;
+    else {
+      phase = 'END';
+      bar = null;
+      snap(SCENARIOS[scnId].name + ' 结局 —— ' + last, { outcome: outcome });
+    }
+  }
+  return { frames: frames, log: log, crash: crashed, outcome: outcome };
+}
+
+function runSelfTest(out) {
+  let pass = 0, fail = 0;
+  const lines = [];
+  const t = (cond, msg) => { cond ? pass++ : fail++;
+    lines.push((cond ? 'PASS' : 'FAIL') + ' ' + msg); };
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const R = n => 'Relocated ' + n + ' objects.';
+  const at = (f, a) => f.heap[+a.charAt(0)][+a.slice(2)];
+
+  // Output lines below are transcribed from the gc8_zgc binary.
+  const logs = {
+    S1: [R(7)], S2: [R(3)], S3: [R(3), R(4)], S4: [R(3)], S5: [R(4)],
+  };
+  for (const s of Object.keys(logs)) {
+    const r = runScenario(s);
+    t(!r.crash && eq(r.log, logs[s]), s + ' 输出 == C 二进制');
+  }
+  // After a pause: roots are fresh and untagged, every heap field is
+  // stale-colored and still points into the old space.
+  let r = runScenario('S1');
+  let f = r.frames.find(x => x.gcLine === R(7));
+  t(eq(f.stack, ['1:0']) && f.healCount === 0 && f.color === 1,
+    'S1 停顿后：根已改写（不带颜色）、healCount 为 0、视图翻转为 c1');
+  t(at(f, '1:0').head.addr === '0:2' && at(f, '1:0').head.color === 0 &&
+    at(f, '1:0').tail.addr === '0:5' && at(f, '1:0').tail.color === 0 && at(f, '0:2').kind === 'FWD',
+    'S1 停顿没有改写堆字段：仍存旧地址 + 旧颜色，旧空间留着 husk 当转发表');
+  f = r.frames[r.frames.length - 2];
+  t(f.healCount === 2 && at(f, '1:0').tail.addr === '1:2' && at(f, '1:0').tail.color === 1,
+    'S1 两次读取各治愈一个字段（"Inner pair should survive." / "Leaf values should survive."）');
+
+  // The razor case: a fresh-colored store of an old-space address.
+  r = runScenario('S2');
+  f = r.frames.find(x => x.desc.indexOf('objectSetTail(q, v)') >= 0);
+  t(at(f, '1:0').tail.addr === '0:1' && at(f, '1:0').tail.color === 1 && f.healCount === 1 && at(f, '0:1').kind === 'FWD',
+    'S2 剃刀情况：存入的旧地址染着当前颜色 c1（颜色比较会放行），存入不治愈');
+  f = r.frames.find(x => x.barrierTrace && x.barrierTrace.label === '&q->tail' && x.barrierTrace.kind === 'heal' && x.healCount === 2);
+  t(f && at(f, '1:0').tail.addr === '1:2', 'S2 只有 husk 检查能救：经转发表治愈到新地址');
+  r = runScenario('S2', { barrier: false });
+  t(r.crash === 'Healed pointer reads correctly.' && eq(r.log, [R(3)]),
+    'S2/关屏障 == gc8_bo："Relocated 3 objects." 后 "Healed pointer reads correctly."');
+  // Barrier off: the model names the same failing check as the real builds
+  // (gc8_bo for S2; the others built one test at a time with -DLOAD_BARRIER_OFF).
+  const offCrash = { S1: 'Inner pair should survive.', S3: 'The sweep counted both lazy heals.',
+                     S4: 'Fast-path loads read correctly.', S5: 'Cycle should close through healing.' };
+  for (const s of Object.keys(offCrash)) {
+    const o = runScenario(s, { barrier: false });
+    t(o.crash === offCrash[s] && eq(o.log, logs[s]), s + '/关屏障：同一条失败断言、同样的输出');
+  }
+
+  r = runScenario('S3');
+  f = r.frames.find(x => x.gcLine === R(4));
+  t(f.healCount === 2, 'S3 第二次停顿开头的 healAll 治愈了 2 个陈旧字段');
+  t(r.frames[r.frames.length - 2].healCount === 4, 'S3 视图再翻转后的两次读取又治愈 2 次（共 4）');
+  r = runScenario('S4');
+  t(!r.crash && r.frames[r.frames.length - 2].healCount === 1, 'S4 快路径 100 次读取不治愈');
+  r = runScenario('S6', { snap: false });
+  t(eq(r.log, [R(16), R(16), R(16), R(16), '4 relocations, 0 heals.']), 'S6 == perfTest 实测');
+
+  lines.push('== ' + pass + ' passed, ' + fail + ' failed ==');
+  if (out) out(lines.join('\n'));
+  return { pass: pass, fail: fail, lines: lines };
+}
+</script>
+
+<script>
+// ---- UI (all DOM references live below this line) ----
+const PHASE = { MUT: 'mutator', LOAD: '读屏障', HEAL: '停顿 ① healAll', ROOTS: '停顿 ② 复制根',
+                SCAN: '停顿 ③ scan（只复制）', FLIP: '停顿 ④ 互换 + 翻转颜色', DONE: '输出', CRASH: 'exit(1)', END: '结局' };
+let cur = { scn: 'S1', barrier: true, run: null, idx: 0, timer: null };
+
+function rebuild() {
+  cur.run = runScenario(cur.scn, { barrier: cur.barrier });
+  cur.idx = Math.min(cur.idx, cur.run.frames.length - 1);
+  document.getElementById('blurb').textContent = SCENARIOS[cur.scn].blurb +
+    (cur.barrier ? '' : ' 【读屏障已关闭：看它死在哪条断言】');
+  document.getElementById('locbox').style.display = cur.scn === 'S2' ? '' : 'none';
+  render();
+}
+function render() {
+  const f = cur.run.frames[cur.idx];
+  drawSpaces(f);
+  drawTallies(f);
+  drawSide(f);
+  document.getElementById('narr').textContent =
+    (cur.idx + 1) + '/' + cur.run.frames.length + '  ' + f.desc;
+  const b = document.getElementById('banner');
+  if (f.outcome) {
+    b.style.display = 'block';
+    b.className = f.outcome.kind === 'CRASH' ? 'crash' : 'ok';
+    b.textContent = (f.outcome.kind === 'CRASH' ? '\u2718 ' : '\u2714 ') + f.outcome.text +
+      ' \u2014\u2014 C 证据：' + f.outcome.evidence;
+  } else b.style.display = 'none';
+  syncButtons();
+}
+const at = (f, a) => f.heap[+a.charAt(0)][+a.slice(2)];
+/* A colored pointer as the C stores it: address + view-color bit. */
+function ptrHtml(f, p) {
+  if (p === null) return '<em class="ptr" style="background:#eee;color:#888">NULL</em>';
+  const stale = p.color !== f.color, husk = f.heap[p.addr.charAt(0)] && at(f, p.addr) && at(f, p.addr).kind === 'FWD';
+  return '<em class="ptr c' + p.color + (stale ? ' stale' : '') + '" title="地址 ' + p.addr + '，颜色位 ' + p.color +
+    (stale ? '（与当前视图 c' + f.color + ' 不同：陈旧）' : '') + '">' + at(f, p.addr).name + ' \u00b7c' + p.color +
+    (husk ? ' \u26a1' : '') + '</em>';
+}
+
+function drawSpaces(f) {
+  const box = document.getElementById('spaces');
+  if (!SCENARIOS[cur.scn].slots) {       /* perfTest: bars */
+    let h = '';
+    for (const s of [0, 1]) {
+      const alloc = s === f.space, used = alloc ? f.freeCount : 0;
+      h += '<div class="space"><div class="slabel">space ' + s + '<b>' + (alloc ? '分配中' : '旧空间 / 闲置') +
+        '</b>已用 ' + used + ' / ' + f.heapMax + '</div><div class="bar' + (used === f.heapMax ? ' full' : '') +
+        '"><i style="width:' + (100 * used / f.heapMax) + '%"></i></div></div>';
+    }
+    box.innerHTML = h;
+    return;
+  }
+  const paused = f.phase === 'HEAL' || f.phase === 'ROOTS' || f.phase === 'SCAN';
+  let h = '';
+  for (const s of [0, 1]) {
+    const alloc = s === f.space;
+    const role = alloc ? (paused ? 'from · 复制源' : '分配中')
+                       : (paused ? 'to · 复制目标' : (f.relocateCount ? '旧空间 · 转发表（husk 留到下次停顿）' : '空闲 · to-space'));
+    h += '<div class="space"><div class="slabel">space ' + s + '<b>' + role + '</b>freeCount ' + (alloc ? f.freeCount : '\u2013') +
+      (paused && !alloc ? '<br>toCount ' + f.toCount : '') + '</div><div class="slots">';
+    for (let i = 0; i < f.heapMax; i++) {
+      const a = s + ':' + i, o = f.heap[s][i];
+      let cursors = '';
+      if (alloc && !paused && i === f.freeCount) cursors = '<span class="cur free">free</span>';
+      if (alloc && !paused && f.freeCount === f.heapMax && i === f.heapMax - 1) cursors = '<span class="cur free">free（满）</span>';
+      if (!alloc && paused) {
+        if (i === f.scan && i === f.toCount) cursors = '<span class="cur scan">scan=free</span>';
+        else if (i === f.scan) cursors = '<span class="cur scan">scan</span>';
+        else if (i === f.toCount) cursors = '<span class="cur free">free</span>';
+      }
+      const hot = f.focus.indexOf(a) >= 0 ? ' hot' : '';
+      if (!o) { h += '<div class="slot empty">' + cursors + '<i>' + a + '</i></div>'; continue; }
+      if (o.kind === 'FWD') {
+        h += '<div class="slot fwd' + hot + '">' + cursors + '<b>' + o.name + '</b>\u2192 ' + o.forward + '<i>' + a + ' husk</i></div>';
+      } else if (o.kind === 'INT') {
+        const dead = !alloc ? ' dead' : '';
+        h += '<div class="slot int' + hot + dead + '">' + cursors + '<b>' + o.name + '</b>int ' + o.value + '<i>' + a + '</i></div>';
+      } else {
+        const dead = !alloc ? ' dead' : '';
+        h += '<div class="slot pair' + hot + dead + '">' + cursors + '<b>' + o.name + '</b><div>head ' + ptrHtml(f, o.head) +
+          '</div><div>tail ' + ptrHtml(f, o.tail) + '</div><i>' + a + '</i></div>';
+      }
+    }
+    h += '</div></div>';
+  }
+  box.innerHTML = h;
+}
+function drawTallies(f) {
+  const stat = (k, v) => '<div class="stat"><small>' + k + '</small><b>' + v + '</b></div>';
+  document.getElementById('tallies').innerHTML =
+    '<div class="stat"><small>当前视图颜色</small><span class="view c' + f.color + '">color = ' + f.color + '</span></div>' +
+    stat('healCount（治愈次数）', f.healCount) + stat('relocateCount（停顿次数）', f.relocateCount) +
+    stat('space', f.space) + stat('freeCount', f.freeCount + (f.heap ? ' / ' + f.heapMax : ' / ' + f.heapMax));
+}
+function drawSide(f) {
+  const name = a => f.heap ? at(f, a).name : String(a);
+  document.getElementById('vmstack').innerHTML = f.stack.length
+    ? f.stack.map((a, i) => '<span class="cell' + (f.focus.indexOf(a) >= 0 ? ' hot' : '') + (i === f.stack.length - 1 ? ' top' : '') +
+        '">' + name(a) + ' <small>' + a + '</small></span>').join('') + '<span class="empty">← 栈顶</span>'
+    : '<span class="empty">（空）</span>';
+  document.getElementById('locals').innerHTML = f.locals.length
+    ? f.locals.map(l => '<span class="cell' + (f.heap[l[1].charAt(0)] && at(f, l[1]) && at(f, l[1]).kind === 'FWD' ? ' stale' : '') + '">' +
+        l[0] + ' → ' + l[1] + (at(f, l[1]).kind === 'FWD' ? '（已是 husk）' : '') + '</span>').join('')
+    : '<span class="empty">（无）</span>';
+  const tr = f.barrierTrace;
+  document.getElementById('loadtrace').textContent = tr ? tr.label + '：' + tr.text : '（当前步骤没有字段读取）';
+  const st = document.getElementById('phase');
+  st.textContent = PHASE[f.phase];
+  st.className = 'phase ' + f.phase;
+}
+
+function syncButtons() {
+  for (const id of Object.keys(SCENARIOS))
+    document.getElementById('scn-' + id).classList.toggle('on', cur.scn === id);
+  document.getElementById('bar-1').classList.toggle('on', cur.barrier);
+  document.getElementById('bar-0').classList.toggle('off', !cur.barrier);
+  document.getElementById('btn-step').disabled = cur.idx >= cur.run.frames.length - 1;
+  document.getElementById('btn-back').disabled = cur.idx <= 0;
+}
+function stopPlay() {
+  if (cur.timer) { clearInterval(cur.timer); cur.timer = null; }
+}
+function step() { cur.idx = Math.min(cur.idx + 1, cur.run.frames.length - 1); render(); }
+function back() { cur.idx = Math.max(cur.idx - 1, 0); render(); }
+function skipPhase() {     /* jump to the next frame of a different phase */
+  const p = cur.run.frames[cur.idx].phase;
+  const j = cur.run.frames.findIndex((f, i) => i > cur.idx && f.phase !== p);
+  cur.idx = j < 0 ? cur.run.frames.length - 1 : j;
+  render();
+}
+function play() {
+  if (cur.timer) { stopPlay(); return; }
+  cur.timer = setInterval(() => {
+    if (cur.idx >= cur.run.frames.length - 1) { stopPlay(); return; }
+    step();
+  }, 700);
+}
+
+document.querySelectorAll('[id^=scn-]').forEach(b =>
+  b.onclick = () => { stopPlay(); cur.scn = b.id.slice(4); cur.idx = 0; rebuild(); });
+document.getElementById('bar-1').onclick = () => { stopPlay(); cur.barrier = true; rebuild(); };
+document.getElementById('bar-0').onclick = () => { stopPlay(); cur.barrier = false; rebuild(); };
+document.getElementById('btn-step').onclick = () => { stopPlay(); step(); };
+document.getElementById('btn-back').onclick = () => { stopPlay(); back(); };
+document.getElementById('btn-skip').onclick = () => { stopPlay(); skipPhase(); };
+document.getElementById('btn-reset').onclick = () => { stopPlay(); cur.idx = 0; render(); };
+document.getElementById('btn-play').onclick = play;
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight') { stopPlay(); step(); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { stopPlay(); back(); e.preventDefault(); }
+  else if (e.key === ' ') { play(); e.preventDefault(); }
+});
+
+if (location.search.indexOf('selftest') >= 0) {
+  /* Diagnostic mode: no interactive run is built (cur.run stays null),
+     so the controls stay hidden rather than armed and crashing. */
+  document.querySelectorAll('.controls').forEach(c => c.style.display = 'none');
+  runSelfTest(s => { document.getElementById('selftest').textContent = s; });
+  document.getElementById('selftest').style.display = 'block';
+} else {
+  rebuild();
+}
+</script>
+</body>
+</html>

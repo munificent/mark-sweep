@@ -2,7 +2,7 @@
 
 本文按构建顺序讲解本仓库十二个收集器的**算法本身**：每一阶段解决前一阶段留下的什么问题、核心思想如何落成最小实现、哪些测试锚定了正确性。每节配 `file:line` 引用，可直接跳进源码对照阅读。
 
-阅读建议：先读各文件头部注释（算法自述），再按 README 的 diff 命令看相邻差异，最后回到本文看"为什么"。测试是最诚实的文档——每节的"反证"小节告诉你：**把算法的某一半拆掉，哪个测试会以什么方式失败**。
+阅读建议：先读各文件头部注释（算法自述），再按 README 的 diff 命令看相邻差异，最后回到本文看"为什么"。测试是最诚实的文档——每节的"反证"小节告诉你：**把算法的某一半拆掉，哪个测试会以什么方式失败**。每节末尾的"动画"行指向 `docs/` 下对应的交互动画页：把该阶段的测试逐帧重放，失败构建可切换对照，结局横幅附 C 二进制证据。
 
 ```
 gc0 mark-sweep ──递归爆栈──▶ gc1 worklist ──原子sweep停顿──▶ gc2 三色+屏障
@@ -37,6 +37,9 @@ gc9 引用计数 ──环泄漏钉住──▶ gc10 周期收集器（两大范
 
 **留给后面的问题**：递归 `mark` 每层链一个 C 栈帧（→ gc1）；sweep 整体是原子停顿（→ gc2）；free 造成的碎片与逐对象 malloc 开销（→ gc3）。
 
+**动画**：`docs/marksweep-animation.html` 重放本节与 gc1 的四个场景（可达性、环、
+深链、自适应阈值），递归 / worklist 两种标记器切换对照，结局横幅附 C 二进制证据。
+
 ---
 
 ## gc1 — 迭代标记：显式 worklist（`gc1_iterative.c`）
@@ -48,6 +51,10 @@ gc9 引用计数 ──环泄漏钉住──▶ gc10 周期收集器（两大范
 **为什么定长数组不行**：链式深图的 worklist 深度是 O(图深)——深链照样打爆 256 槽的定长数组，必须动态增长（这是 spec 时纠正过的一个设计错误）。
 
 **现代对应**：所有生产收集器都用显式标记栈；递归在"堆是任意敌意图"的前提下不可用。
+
+**动画**：`docs/marksweep-animation.html` 的深链场景可把标记器切到"递归（gc0）"逐步
+对照——深度 8 时 worklist 的峰值只有 2（链挂在 `head` 上，int 在 `tail`），而递归版
+在 1,000,000 层以 exit 139 爆栈（页内附实测输出）。
 
 ---
 
@@ -99,6 +106,10 @@ gc:  toCount = 0
 
 **反证**：`gc3_overflow`（`-DOVERFLOW_TEST`）证明容量上限真的会被 `check("Heap overflow!")` 拦住（注意测试必须用链式构建——平坦 pushInt 会先撞 `STACK_MAX` 256，这个坑本身修过一次）。
 
+**动画**：`docs/copying-animation.html` 逐帧重放 Cheney 扫描（`scan` / `free` 两个
+游标）、尸体里的转发 husk、停顿后失效的 C 指针，以及 `gc3_overflow` 的
+"Heap overflow!" 与 perfTest 的真实 4096 槽堆。
+
 **残留问题**：堆利用率 ≤50%、容量固定；以及"活过一轮就死"的对象没有便宜的去处（→ gc4、gc5 两条路）。
 
 ---
@@ -120,6 +131,9 @@ gc:  toCount = 0
 **反证**：`gc4_bo`（`-DREMSET_OFF`）死于 test5（gc4_generational.c:460）——仅被老年代引用的年轻对象在 minor 后被丢；利用"nursery 游标归零但内存未释放"的窗口，用槽位复用让丢失**按值可观测**，零 UB。
 
 **诚实的故事**：perfTest 统计 78 minor / 32 major / 636 晋升——首次存活即晋升让"恰好在场的短命对象"晋升污染老年代，major 频发。这不是 bug，是**没有年龄阈值**的必然后果（真实 JVM 加 survivor 空间正是为此），注释与 spec 修订里都有说明。
+
+**动画**：`docs/generational-animation.html` 重放晋升、槽位 worklist、remembered set
+杀手（`gc4_bo` 的 `REMSET_OFF` 作开关）与 perfTest 的 78 / 32 / 636。
 
 ---
 
@@ -155,6 +169,9 @@ minor 后仍年轻、两次后晋升。
 **没有失败构建**：老化没有可关闭的屏障语义，行为由 t1/t6 的精确计数与
 perfTest 的零断言直接锚定。
 
+**动画**：同一页面 `docs/generational-animation.html` 可切到 gc4s——年龄语义、
+survivor 晋升，以及 perfTest 的 83 / 0 / 0 与 gc4 并排。
+
 ---
 
 ## gc5 — Lisp2 标记-压缩：滑动三趟（`gc5_compact.c`）
@@ -179,6 +196,9 @@ Pass3:    逐个下滑 *dest = *object（dest ≤ src，升序无前向覆盖）
 **反证（变异级）**：test7 的三轮收集中，第三轮"两条链死亡"专钉**标记清理**——终审时真的删掉 `object->marked = 0;` 做过变异验证：变异体死于 "Dead chains must not leak across rounds."。另一个教训写在测试里：**freeVM 触发的 gc 根集为空，不构成跨轮测试**（gc5 终审的重要发现）。
 
 **成本诚实账**：Pass 1/3 扫**全占用区间**而非活集——压缩是 O(堆占用)，这正是区域化/分代堆存在的原因（gc4 注释与此呼应）。
+
+**动画**：`docs/compact-animation.html` 逐趟重放 Pass 1–3（`forward` 派发、引用改写、
+保序滑动），含 test7 的"合并空洞、保序"与 perfTest 的 8192 槽真实堆。
 
 ---
 
@@ -255,6 +275,10 @@ young 里释放 13 个区的机制。
 最终 t5 断言 `objectsMoved == 599`：**复制成本重新跟住活集**——这条断言的
 三层修复史本身就是区域收集器工程难点的微缩教材。
 
+**动画**：`docs/regions-animation.html` 用 4×4 的 toy 区域网格逐停顿重放年轻代疏散、
+跨区环的 rset 种子、`gc7_bo` 杀手、Garbage-First 选区、`CSET_BUDGET` 与收集梯子
+（perfTest 与梯子按真实的 512 槽区展示）。
+
 ---
 
 ## gc8 — 染色指针 + 读屏障：ZGC 的惰性治愈（`gc8_zgc.c`）
@@ -285,6 +309,10 @@ young 里释放 13 个区的机制。
 
 **反证**：`gc8_bo`（`-DLOAD_BARRIER_OFF`）把 loadRef 退化为裸读，死于 t5 的
 值检查——返回的 husk 之 union 读作指针位，确定性 ≠ 42，有效内存零 UB。
+
+**动画**：`docs/zgc-animation.html` 逐帧重放停顿四步（`healAll` → 复制根 → 只复制的
+scan → 互换 + 翻色）与 `loadRef` 的快 / 慢路径判定；t5 剃刀情况单列，`gc8_bo` 的
+`LOAD_BARRIER_OFF` 作开关。
 
 **诚实注记**：真 ZGC 的颜色在 64 位指针高位（Marked0/1/Remapped）、治愈经全局
 转发表无需类型检查、搬迁真并发、旧页按页惰性回收——本玩具分别用 bit0、husk
@@ -325,6 +353,10 @@ free——普通测试全绿，但 `make asan` 抓出**两层** use-after-free�
 （幸存者经 pop-hold-repush 惯用语保根）；perfTest 一次清百岛（`freed 400`）。
 **反证**：`gc10_bo`（`-DNO_SCAN_BLACK`）删掉救援 → 外部存活的岛被误杀——
 死于 t8 的 "Should have preserved the island."。
+
+**动画**：`docs/refcount-animation.html` 以对象图上的引用箭头对照 `refCount`——
+gc9 的级联释放、三步存入法（两种错误顺序可切换，附 ASan 证据）与环泄漏；gc10 的
+四步按 worklist 逐次弹出重放，`gc10_bo` 的 `NO_SCAN_BLACK` 作开关。
 
 **真实世界对照**：Python 的 gc 即此族（差异：分代候选缓冲 + 阈值自动触发 vs
 显式调用）；Swift/ObjC 选择不自动收环，把问题交给程序员（`weak`/`unowned`）；
